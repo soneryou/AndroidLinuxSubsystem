@@ -10,9 +10,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   JAVA_VERSION: '21'
-  NODE_VERSION: '22'
+  NODE_VERSION: '24'
   ROBOLECTRIC_SDK_API: '36'
   ROBOLECTRIC_MIRROR_URL: ${{ vars.ROBOLECTRIC_MIRROR_URL || 'https://maven-central.storage-download.googleapis.com/maven2' }}
 
@@ -24,63 +28,74 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup Node.js tooling
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      - name: Validate project metadata with Node.js
+      - name: Validate project metadata and documentation with Node.js
         run: |
-          node -e '
-            const fs = require("fs");
+          node --input-type=module -e '
+            import fs from "node:fs";
             const meta = JSON.parse(fs.readFileSync("metadata.json", "utf8"));
-            if (!meta.name || meta.name !== "Android Linux Subsystem") {
-              throw new Error("metadata.json name mismatch: " + meta.name);
+            if (meta.name !== "Android Linux Subsystem") {
+              throw new Error(`Expected metadata.json name "Android Linux Subsystem", got "${meta.name}"`);
             }
-            console.log("Verified metadata.json for", meta.name, "(Node", process.version + ")");
+            const requiredFiles = ["README.md", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "app/build.gradle.kts"];
+            for (const f of requiredFiles) {
+              if (!fs.existsSync(f)) throw new Error(`Missing required file: ${f}`);
+            }
+            console.log(`Validated metadata.json and ${requiredFiles.length} repository files on Node ${process.version}`);
           '
 
       - name: Setup JDK (Temurin 21)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Setup Android SDK (cmdline-tools & platform-tools)
+        uses: android-actions/setup-android@v4
         with:
-          packages: platform-tools
+          packages: 'platform-tools'
 
       - name: Install Android SDK platforms and latest build-tools
         run: |
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
-          # Install newest published build-tools and API 37 platform if available on the SDK channel
-          LATEST_BUILD_TOOLS=$(sdkmanager --list 2>/dev/null | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)
+
+          LATEST_BUILD_TOOLS=$(sdkmanager --list 2>/dev/null \
+            | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' \
+            | sort -V \
+            | tail -n 1 || true)
           if [ -n "$LATEST_BUILD_TOOLS" ]; then
-            echo "Installing latest build-tools: $LATEST_BUILD_TOOLS"
-            sdkmanager "$LATEST_BUILD_TOOLS" || true
+            echo "Installing newest available build-tools: $LATEST_BUILD_TOOLS"
+            sdkmanager "$LATEST_BUILD_TOOLS"
           fi
+
           if sdkmanager --list 2>/dev/null | grep -qE 'platforms;android-37(\s|$)'; then
             echo "Installing platforms;android-37"
             sdkmanager "platforms;android-37"
           elif sdkmanager --list 2>/dev/null | grep -q 'platforms;android-37'; then
-            API37_PKG=$(sdkmanager --list 2>/dev/null | grep -oE 'platforms;android-37[^ ]*' | sort -V | tail -n 1)
+            API37_PKG=$(sdkmanager --list 2>/dev/null \
+              | grep -oE 'platforms;android-37[^ ]*' \
+              | sort -V \
+              | tail -n 1)
             echo "Installing $API37_PKG"
             sdkmanager "$API37_PKG"
           else
-            echo "::warning::platforms;android-37 not listed on default SDK channel; check preview/canary repository if compileSdk=37 fails."
+            echo "::warning::platforms;android-37 is not yet listed on the default SDK channel; configure the preview channel if compileSdk=37 fails."
           fi
 
-      - name: Setup Gradle caching
-        uses: gradle/actions/setup-gradle@v4
+      - name: Setup Gradle (wrapper validation & build cache)
+        uses: gradle/actions/setup-gradle@v6
         with:
           cache-read-only: false
 
-      - name: Cache Robolectric Maven mirror jars
-        uses: actions/cache@v4
+      - name: Cache Robolectric mirror jars
+        uses: actions/cache@v6
         with:
           path: |
             ~/.m2/repository/org/robolectric
@@ -89,9 +104,15 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-robolectric-sdk${{ env.ROBOLECTRIC_SDK_API }}-
 
-      - name: Ensure debug keystore exists for signingConfig
+      - name: Prepare debug keystore
         run: |
-          if [ ! -f debug.keystore ]; then
+          if [ -f debug.keystore ]; then
+            echo "Using existing debug.keystore"
+          elif [ -f debug.keystore.base64 ]; then
+            echo "Decoding debug.keystore from debug.keystore.base64"
+            base64 --decode debug.keystore.base64 > debug.keystore
+          else
+            echo "Generating ephemeral CI debug.keystore"
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storepass android \
@@ -104,10 +125,7 @@ jobs:
           fi
 
       - name: Ensure Gradle wrapper is executable
-        run: |
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-          fi
+        run: chmod +x ./gradlew
 
       - name: Run Unit & Robolectric Tests (via Robolectric mirror)
         run: |
@@ -117,33 +135,34 @@ jobs:
             -Drobolectric.dependency.repo.id="robolectric-mirror"
 
       - name: Compile Debug APK
-        run: |
-          ./gradlew :app:assembleDebug --stacktrace
+        run: ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Inspect compiled APK with apkanalyzer / aapt2
+      - name: Inspect compiled APK with aapt2 & expose path
+        id: apk
         run: |
-          APK_PATH=$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)
+          APK_PATH=$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)
           if [ -z "$APK_PATH" ]; then
-            echo "No debug APK found!" >&2
+            echo "No debug APK found under app/build/outputs/apk/debug!" >&2
             exit 1
           fi
           ls -lh "$APK_PATH"
-          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1 || true)
+          echo "path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          AAPT2=$(find "${ANDROID_HOME}/build-tools" -name aapt2 | sort -V | tail -n 1 || true)
           if [ -n "$AAPT2" ]; then
             "$AAPT2" dump badging "$APK_PATH" | head -n 20
           fi
 
-      - name: Upload Debug APK Artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload Debug APK Artifact (unzipped)
+        uses: actions/upload-artifact@v7
         with:
-          name: android-linux-subsystem-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: ${{ steps.apk.outputs.path }}
+          archive: false
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload Unit & Robolectric Test Reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unit-test-reports
           path: app/build/reports/tests/testDebugUnitTest/
@@ -154,7 +173,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable

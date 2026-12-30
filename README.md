@@ -50,7 +50,7 @@ Open-source, capability-driven ARM64 Linux virtualization platform for Android b
 | Min SDK | API `24` |
 | Robolectric | `4.16.1` (pinned to SDK `36` in `app/src/test/resources/robolectric.properties`) |
 | JDK (CI / Build) | Eclipse Temurin JDK `21` (Java 11 bytecode target) |
-| Node.js (CI Tooling) | Node.js `22` LTS |
+| Node.js (CI Tooling) | Node.js `24` |
 | Rust Workspace | Stable (`native/rust/`: `vm-core`, `guest-agent-proto`) |
 
 ## Building & Testing Locally
@@ -72,11 +72,12 @@ If Robolectric downloads are slow or blocked in your network, pass a Maven Centr
 
 ## GitHub Actions CI
 
-The workflow at `.github/workflows/ci.yml` runs on pushes/PRs to `main` and manual dispatch (`workflow_dispatch`):
+The workflow at `.github/workflows/ci.yml` runs on pushes/PRs to `main` and manual dispatch (`workflow_dispatch`) using current Node 24-native GitHub Actions (`checkout@v7`, `setup-node@v7`, `setup-java@v6`, `setup-android@v4`, `setup-gradle@v6`, `cache@v6`, and `upload-artifact@v7`):
 
-- Installs **Node.js 22**, **JDK 21**, **Android SDK** (`platform-tools`, `platforms;android-36`, latest available `build-tools` & `platforms;android-37`), and caches Gradle + Robolectric Maven jars.
-- Configures the Robolectric Maven mirror via repository variable `ROBOLECTRIC_MIRROR_URL` (defaults to Google's Maven Central mirror).
-- Runs metadata validation, unit/Robolectric tests, generates a temporary CI `debug.keystore` if absent, compiles the Debug APK (`:app:assembleDebug`), and uploads the APK and test report as workflow artifacts.
+- Validates `metadata.json` and required project files on **Node.js 24**.
+- Configures **Temurin JDK 21**, **Android SDK** (`platform-tools`, `platforms;android-36`, newest available `build-tools` & `platforms;android-37`), and **Gradle** with automatic wrapper validation and build caching.
+- Caches Robolectric jars and configures the Maven mirror via repository variable `ROBOLECTRIC_MIRROR_URL` (defaults to Google's Maven Central mirror).
+- Decodes `debug.keystore` from `debug.keystore.base64` when present (or generates an ephemeral CI keystore), runs `:app:testDebugUnitTest`, compiles `:app:assembleDebug`, inspects the APK with `aapt2`, and uploads the unzipped `.apk` directly (`archive: false`) plus test reports.
 - Checks the Rust workspace (`native/rust/`).
 
 ## Known Technical Limitations
