@@ -1,0 +1,6 @@
+{
+  "name": "Android Linux Subsystem",
+  "description": "Capability-driven AVF, pKVM, and crosvm ARM64 Linux virtual machine manager for Android with real hardware detection, SHA-256 image verification, SAF ISO inspection, sparse virtual disks, ANSI terminal bridge, and virtio-gpu SurfaceView display pipeline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

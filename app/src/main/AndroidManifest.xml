@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Normal install-time permissions strictly required for distro downloads, VM lifecycle, and networking -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- Runtime permissions (requested explicitly in Compose only when user uses the feature) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- AVF permissions: declared for inspection/authorized privileged or OEM integration only.
+         Standard third-party apps will NOT automatically be granted these permissions. -->
+    <uses-permission
+        android:name="android.permission.MANAGE_VIRTUAL_MACHINE"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.USE_CUSTOM_VIRTUAL_MACHINE"
+        tools:ignore="ProtectedPermissions" />
+
+    <application
+        android:name="org.androidlinux.subsystem.AlsApplication"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AndroidLinuxSubsystem"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.AndroidLinuxSubsystem"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Foreground Service hosting active VM lifecycle sessions and verified image downloads -->
+        <service
+            android:name="org.androidlinux.subsystem.runtime.VmForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs user-initiated ARM64 Linux virtual machine lifecycle sessions and verified disk image operations." />
+        </service>
+
+    </application>
+
+</manifest>

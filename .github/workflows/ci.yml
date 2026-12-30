@@ -1,0 +1,167 @@
+name: Android Linux Subsystem CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: '21'
+  NODE_VERSION: '22'
+  ROBOLECTRIC_SDK_API: '36'
+  ROBOLECTRIC_MIRROR_URL: ${{ vars.ROBOLECTRIC_MIRROR_URL || 'https://maven-central.storage-download.googleapis.com/maven2' }}
+
+jobs:
+  android-build-and-test:
+    name: Build APK & Run Robolectric Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js tooling
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Validate project metadata with Node.js
+        run: |
+          node -e '
+            const fs = require("fs");
+            const meta = JSON.parse(fs.readFileSync("metadata.json", "utf8"));
+            if (!meta.name || meta.name !== "Android Linux Subsystem") {
+              throw new Error("metadata.json name mismatch: " + meta.name);
+            }
+            console.log("Verified metadata.json for", meta.name, "(Node", process.version + ")");
+          '
+
+      - name: Setup JDK (Temurin 21)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK platforms and latest build-tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          # Install newest published build-tools and API 37 platform if available on the SDK channel
+          LATEST_BUILD_TOOLS=$(sdkmanager --list 2>/dev/null | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)
+          if [ -n "$LATEST_BUILD_TOOLS" ]; then
+            echo "Installing latest build-tools: $LATEST_BUILD_TOOLS"
+            sdkmanager "$LATEST_BUILD_TOOLS" || true
+          fi
+          if sdkmanager --list 2>/dev/null | grep -qE 'platforms;android-37(\s|$)'; then
+            echo "Installing platforms;android-37"
+            sdkmanager "platforms;android-37"
+          elif sdkmanager --list 2>/dev/null | grep -q 'platforms;android-37'; then
+            API37_PKG=$(sdkmanager --list 2>/dev/null | grep -oE 'platforms;android-37[^ ]*' | sort -V | tail -n 1)
+            echo "Installing $API37_PKG"
+            sdkmanager "$API37_PKG"
+          else
+            echo "::warning::platforms;android-37 not listed on default SDK channel; check preview/canary repository if compileSdk=37 fails."
+          fi
+
+      - name: Setup Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Cache Robolectric Maven mirror jars
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.m2/repository/org/robolectric
+            ~/.robolectric
+          key: ${{ runner.os }}-robolectric-sdk${{ env.ROBOLECTRIC_SDK_API }}-${{ hashFiles('gradle/libs.versions.toml', 'app/src/test/resources/robolectric.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-robolectric-sdk${{ env.ROBOLECTRIC_SDK_API }}-
+
+      - name: Ensure debug keystore exists for signingConfig
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Ensure Gradle wrapper is executable
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+          fi
+
+      - name: Run Unit & Robolectric Tests (via Robolectric mirror)
+        run: |
+          ./gradlew :app:testDebugUnitTest \
+            --stacktrace \
+            -Drobolectric.dependency.repo.url="${{ env.ROBOLECTRIC_MIRROR_URL }}" \
+            -Drobolectric.dependency.repo.id="robolectric-mirror"
+
+      - name: Compile Debug APK
+        run: |
+          ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Inspect compiled APK with apkanalyzer / aapt2
+        run: |
+          APK_PATH=$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "No debug APK found!" >&2
+            exit 1
+          fi
+          ls -lh "$APK_PATH"
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1 || true)
+          if [ -n "$AAPT2" ]; then
+            "$AAPT2" dump badging "$APK_PATH" | head -n 20
+          fi
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-linux-subsystem-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Unit & Robolectric Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/testDebugUnitTest/
+          retention-days: 7
+
+  rust-core:
+    name: Check Rust Virtualization Workspace
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check Rust workspace
+        working-directory: native/rust
+        run: cargo check --workspace
+
+# Note: Physical AVF/pKVM hardware virtualization tests MUST run on physical
+# compatible ARM64 Android devices and are NOT executed in standard CI.
