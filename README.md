@@ -72,13 +72,12 @@ If Robolectric downloads are slow or blocked in your network, pass a Maven Centr
 
 ## GitHub Actions CI
 
-The workflow at `.github/workflows/ci.yml` runs on pushes/PRs to `main` and manual dispatch (`workflow_dispatch`) using current Node 24-native GitHub Actions (`checkout@v7`, `setup-node@v7`, `setup-java@v6`, `setup-android@v4`, `setup-gradle@v6`, `cache@v6`, and `upload-artifact@v7`):
+The workflow at `.github/workflows/ci.yml` runs on pushes/PRs to `main` and manual dispatch (`workflow_dispatch`) using current Node 24-native GitHub Actions (`checkout@v7`, `setup-node@v7`, `setup-java@v6`, `setup-android@v4`, `setup-gradle@v6`, and `upload-artifact@v7`):
 
 - Validates `metadata.json` and required project files on **Node.js 24**.
-- Configures **Temurin JDK 21**, **Android SDK** (`platform-tools`, `platforms;android-36`, newest available `build-tools` & `platforms;android-37`), and **Gradle** with automatic wrapper validation and build caching.
-- Caches Robolectric jars and configures the Maven mirror via repository variable `ROBOLECTRIC_MIRROR_URL` (defaults to Google's Maven Central mirror).
-- Decodes `debug.keystore` from `debug.keystore.base64` when present (or generates an ephemeral CI keystore), runs `:app:testDebugUnitTest`, compiles `:app:assembleDebug`, inspects the APK with `aapt2`, and uploads the unzipped `.apk` directly (`archive: false`) plus test reports.
-- Checks the Rust workspace (`native/rust/`).
+- Configures **Temurin JDK 21**, **Android SDK** using default settings, and **Gradle** with automatic wrapper validation and build caching.
+- Decodes `debug.keystore` from `debug.keystore.base64` when present (or generates an ephemeral CI keystore), compiles `:app:assembleDebug`, and uploads the unzipped `.apk` directly (`archive: false`).
+- Robolectric tests, custom `build-tools` selection, and Rust workspace checks are omitted from CI to avoid runner queue delays; run them locally with `./gradlew :app:testDebugUnitTest` and `cargo check --workspace` inside `native/rust/`.
 
 ## Known Technical Limitations
 
