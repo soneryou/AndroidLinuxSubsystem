@@ -44,6 +44,19 @@ import org.androidlinux.subsystem.core.runtime.VmBootOutcome
 import org.androidlinux.subsystem.core.runtime.VmForegroundService
 import org.androidlinux.subsystem.core.security.SecurityUtils
 import org.androidlinux.subsystem.core.storage.StorageSummary
+import org.androidlinux.subsystem.runtime.elf.ElfBinaryInspector
+import org.androidlinux.subsystem.runtime.model.BridgeStatus
+import org.androidlinux.subsystem.runtime.model.ElfInspectionReport
+import org.androidlinux.subsystem.runtime.model.InitStrategy
+import org.androidlinux.subsystem.runtime.model.LibcType
+import org.androidlinux.subsystem.runtime.model.LinuxProcessInfo
+import org.androidlinux.subsystem.runtime.model.RuntimeIdentity
+import org.androidlinux.subsystem.runtime.model.UserspaceBackendType
+import org.androidlinux.subsystem.runtime.model.UserspaceCompatibilityReport
+import org.androidlinux.subsystem.runtime.model.UserspaceEnvSpec
+import org.androidlinux.subsystem.runtime.model.UserspaceStatus
+import org.androidlinux.subsystem.runtime.process.LinuxProcessManager
+import java.io.File
 import java.util.UUID
 
 sealed interface AppDestination {
@@ -51,6 +64,7 @@ sealed interface AppDestination {
     data object Distros : AppDestination
     data object Vms : AppDestination
     data object Terminal : AppDestination
+    data object Files : AppDestination
     data object IsoManager : AppDestination
     data object Settings : AppDestination
     data object DesktopDisplay : AppDestination
@@ -63,9 +77,14 @@ class AlsViewModel(
 ) : AndroidViewModel(application) {
 
     private val repo = container.repository
+    private val processManager = LinuxProcessManager(viewModelScope)
     private val downloadJobs = mutableMapOf<String, Job>()
 
     val catalog: List<DistroCatalogItem> = DistroCatalog.items
+    val procSysPolicy: List<Pair<String, String>> = container.fsBridge.describeProcAndSysPolicy()
+    val sharedStoragePath: String get() = container.fsBridge.sharedRoot.absolutePath
+
+    val runningProcesses: StateFlow<List<LinuxProcessInfo>> = processManager.processes
 
     val preferences: StateFlow<UserPreferences> = repo.preferences.stateIn(
         viewModelScope,
@@ -106,6 +125,30 @@ class AlsViewModel(
     private val _capabilities = MutableStateFlow<DeviceCapabilities?>(null)
     val capabilities: StateFlow<DeviceCapabilities?> = _capabilities.asStateFlow()
 
+    private val _userspaceCompat = MutableStateFlow<UserspaceCompatibilityReport?>(null)
+    val userspaceCompat: StateFlow<UserspaceCompatibilityReport?> = _userspaceCompat.asStateFlow()
+
+    private val _bridgeStatus = MutableStateFlow<BridgeStatus?>(null)
+    val bridgeStatus: StateFlow<BridgeStatus?> = _bridgeStatus.asStateFlow()
+
+    private val _sharedFiles = MutableStateFlow<List<File>>(emptyList())
+    val sharedFiles: StateFlow<List<File>> = _sharedFiles.asStateFlow()
+
+    private val _envBackends = MutableStateFlow<Map<String, UserspaceBackendType>>(emptyMap())
+    val envBackends: StateFlow<Map<String, UserspaceBackendType>> = _envBackends.asStateFlow()
+
+    private val _envElfReports = MutableStateFlow<Map<String, ElfInspectionReport>>(emptyMap())
+    val envElfReports: StateFlow<Map<String, ElfInspectionReport>> = _envElfReports.asStateFlow()
+
+    private val _lastElfReport = MutableStateFlow<ElfInspectionReport?>(null)
+    val lastElfReport: StateFlow<ElfInspectionReport?> = _lastElfReport.asStateFlow()
+
+    private val _notificationBridgeEnabled = MutableStateFlow(false)
+    val notificationBridgeEnabled: StateFlow<Boolean> = _notificationBridgeEnabled.asStateFlow()
+
+    private val _clipboardBridgeEnabled = MutableStateFlow(true)
+    val clipboardBridgeEnabled: StateFlow<Boolean> = _clipboardBridgeEnabled.asStateFlow()
+
     private val _storageSummary = MutableStateFlow<StorageSummary?>(null)
     val storageSummary: StateFlow<StorageSummary?> = _storageSummary.asStateFlow()
 
@@ -123,15 +166,15 @@ class AlsViewModel(
             TerminalSession(
                 id = "term_main",
                 vmId = null,
-                title = "Console 1",
-                transport = "virtio-vsock / virtio-console",
+                title = "Shell 1",
+                transport = "PRoot / Shared Android Kernel",
                 connected = false,
-                statusBanner = "No active guest VM console attached",
+                statusBanner = "No active PRoot shell process attached",
                 lines = listOf(
-                    TerminalLine(1L, "\u001B[1;36mAndroid Linux Subsystem\u001B[0m — Console Bridge", isSystem = true),
-                    TerminalLine(2L, "Transport: virtio-vsock (preferred) / virtio-console (fallback)", isSystem = true),
-                    TerminalLine(3L, "\u001B[33mStatus:\u001B[0m No live ARM64 guest kernel is currently booted.", isSystem = true),
-                    TerminalLine(4L, "Real shell I/O attaches only when an authorized AVF/pKVM or KVM/crosvm VM boots.", isSystem = true),
+                    TerminalLine(1L, "\u001B[1;36mAndroid Linux Subsystem\u001B[0m — ${RuntimeIdentity.EXECUTION_MODE_LABEL}", isSystem = true),
+                    TerminalLine(2L, "Backend: PRoot userspace translation (no root, AVF, or pKVM required).", isSystem = true),
+                    TerminalLine(3L, "\u001B[33mStatus:\u001B[0m No live PRoot shell process is currently attached.", isSystem = true),
+                    TerminalLine(4L, "Prepare a rootfs and launch an environment from Envs to stream real stdout/stderr.", isSystem = true),
                 ),
             ),
         ),
@@ -172,15 +215,21 @@ class AlsViewModel(
     fun refreshSystemState() {
         viewModelScope.launch {
             _isRefreshing.value = true
+            val uCompat = withContext(Dispatchers.IO) { container.compatEngine.inspect() }
+            val bridge = withContext(Dispatchers.IO) { container.apiBridges.inspectStatus(_notificationBridgeEnabled.value) }
+            val shared = withContext(Dispatchers.IO) { container.fsBridge.listSharedFiles() }
             val caps = withContext(Dispatchers.IO) { container.capabilityDetector.inspect() }
             val storage = repo.getStorageSummary()
+            _userspaceCompat.value = uCompat
+            _bridgeStatus.value = bridge
+            _sharedFiles.value = shared
             _capabilities.value = caps
             _storageSummary.value = storage
             repo.log(
                 vmId = null,
                 level = "INFO",
-                component = "capability-probe",
-                message = "Probed device: ${caps.manufacturer} ${caps.deviceModel} · API ${caps.apiLevel} · ${caps.overallLevel.label}",
+                component = "compat-engine",
+                message = "Userspace probe: ${uCompat.overallTier.label} · Kernel ${uCompat.hostKernel.osVersion} · PRoot=${if (uCompat.prootExecutable) "ready" else "not bundled"} · AVF not required",
             )
             _isRefreshing.value = false
         }
@@ -269,6 +318,267 @@ class AlsViewModel(
         }
     }
 
+    fun buildUserspaceSpec(vm: VmConfig): UserspaceEnvSpec {
+        val prepared = vm.rootfsPreparedPath?.takeIf { File(it).exists() }
+        val rootfsDir = prepared ?: container.fsBridge.getRootfsDir(vm.id).absolutePath
+        val backend = _envBackends.value[vm.id] ?: UserspaceBackendType.PROOT
+        val libc = if (vm.distroId.contains("alpine", ignoreCase = true)) LibcType.MUSL else LibcType.GLIBC
+        val init = when {
+            vm.distroId.contains("alpine", ignoreCase = true) -> InitStrategy.OPENRC
+            vm.distroId.contains("ubuntu", ignoreCase = true) ||
+                vm.distroId.contains("debian", ignoreCase = true) ||
+                vm.distroId.contains("fedora", ignoreCase = true) ||
+                vm.distroId.contains("arch", ignoreCase = true) -> InitStrategy.DIRECT_SHELL
+            else -> InitStrategy.DIRECT_SHELL
+        }
+        val running = processManager.isRunning(vm.id)
+        val status = when {
+            running -> UserspaceStatus.RUNNING
+            vm.rootfsPreparedPath != null && File(vm.rootfsPreparedPath).exists() -> UserspaceStatus.STOPPED
+            vm.rootfsPath != null -> UserspaceStatus.NOT_INSTALLED
+            else -> UserspaceStatus.NOT_INSTALLED
+        }
+        return UserspaceEnvSpec(
+            id = vm.id,
+            name = vm.name,
+            distroId = vm.distroId,
+            distroName = vm.distroName,
+            rootfsDirPath = rootfsDir,
+            archivePath = vm.rootfsPath,
+            backendType = backend,
+            libcType = libc,
+            initStrategy = init,
+            shellPath = if (libc == LibcType.MUSL) "/bin/sh" else "/bin/bash",
+            workingDir = "/root",
+            fakeRoot = true,
+            bindSharedStorage = true,
+            status = status,
+            lastElfReport = _envElfReports.value[vm.id],
+        )
+    }
+
+    fun buildProotArgvPreview(vm: VmConfig): List<String> =
+        container.prootBackend.buildArgvPreview(buildUserspaceSpec(vm))
+
+    fun setUserspaceBackend(envId: String, backend: UserspaceBackendType) {
+        _envBackends.update { it + (envId to backend) }
+        showMessage("Userspace backend set to ${backend.shortLabel}.")
+    }
+
+    fun startUserspaceShell(vm: VmConfig) {
+        viewModelScope.launch {
+            val compat = withContext(Dispatchers.IO) { container.compatEngine.inspect() }
+            _userspaceCompat.value = compat
+            val spec = buildUserspaceSpec(vm)
+
+            if (spec.backendType == UserspaceBackendType.NATIVE_DIRECT) {
+                val err = container.nativeBackend.buildLaunchCommand(spec, compat).exceptionOrNull()
+                val msg = err?.message ?: "Native Direct backend is experimental (Phase 5)."
+                repo.updateVmStatus(vm.id, VmStatus.UNSUPPORTED, error = msg, detail = "Native Direct backend not yet executable")
+                repo.log(vm.id, "WARN", "native-direct", msg)
+                appendTerminalDiagnostic(vm, VmStatus.UNSUPPORTED, "native-direct", msg)
+                showMessage(msg)
+                return@launch
+            }
+
+            val argvResult = container.prootBackend.buildLaunchCommand(spec, compat, command = null)
+            if (argvResult.isFailure) {
+                val msg = argvResult.exceptionOrNull()?.message ?: "PRoot launch prerequisites not satisfied."
+                repo.updateVmStatus(vm.id, VmStatus.UNSUPPORTED, error = msg, detail = "PRoot preflight blocked")
+                repo.log(vm.id, "WARN", "proot-backend", msg)
+                appendTerminalDiagnostic(vm, VmStatus.UNSUPPORTED, "proot-backend", msg)
+                showMessage("${vm.name}: ${msg.lineSequence().firstOrNull().orEmpty()}")
+                return@launch
+            }
+
+            val argv = argvResult.getOrThrow()
+            val envVars = container.prootBackend.buildEnvironmentVariables(spec)
+            val termSessionId = createOrAttachUserspaceSession(vm)
+            val startRes = withContext(Dispatchers.IO) {
+                processManager.startProcess(
+                    envId = vm.id,
+                    argv = argv,
+                    envVars = envVars,
+                    workingDir = container.fsBridge.runtimeRoot.absolutePath,
+                    onOutputLine = { line, isErr ->
+                        appendLineToSession(termSessionId, line, isError = isErr)
+                    },
+                    onExit = { code ->
+                        viewModelScope.launch {
+                            repo.updateVmStatus(vm.id, VmStatus.STOPPED, error = null, detail = "PRoot shell exited (code $code)")
+                            markSessionConnected(termSessionId, false, "Process exited (code $code)")
+                            appendLineToSession(termSessionId, "\u001B[33m[EXITED code=$code]\u001B[0m PRoot shell terminated.", isSystem = true)
+                            if (processManager.processes.value.isEmpty() && _activeDownloadIds.value.isEmpty()) {
+                                VmForegroundService.stop(getApplication())
+                            }
+                        }
+                    },
+                )
+            }
+
+            startRes.fold(
+                onSuccess = { info ->
+                    VmForegroundService.startForEnvironment(getApplication(), vm.name)
+                    repo.updateVmStatus(vm.id, VmStatus.RUNNING, error = null, detail = "PRoot PID ${info.pid} active (shared Android kernel)")
+                    repo.log(vm.id, "INFO", "proot-backend", "Launched PRoot shell PID ${info.pid} for '${vm.name}'.")
+                    repo.audit("proot-backend", "START_SHELL", true, "Env ${vm.id} PID=${info.pid}")
+                    markSessionConnected(termSessionId, true, "Connected via PRoot · PID ${info.pid} (shared kernel)")
+                    appendLineToSession(termSessionId, "\u001B[1;32m[ATTACHED]\u001B[0m PRoot PID ${info.pid} — shared Android kernel (${compat.hostKernel.osVersion}).", isSystem = true)
+                    _activeDestination.value = AppDestination.Terminal
+                    showMessage("Started ${vm.name} via PRoot (PID ${info.pid}).")
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Failed to spawn PRoot process."
+                    repo.updateVmStatus(vm.id, VmStatus.FAILED, error = msg, detail = "PRoot exec failed")
+                    repo.log(vm.id, "ERROR", "proot-backend", msg)
+                    appendTerminalDiagnostic(vm, VmStatus.FAILED, "proot-backend", msg)
+                    showMessage("PRoot start failed: $msg")
+                },
+            )
+        }
+    }
+
+    fun stopUserspaceEnv(vm: VmConfig, force: Boolean = false) {
+        viewModelScope.launch {
+            val stoppedReal = processManager.stopEnvironment(vm.id, force = force)
+            if (stoppedReal) {
+                repo.updateVmStatus(vm.id, VmStatus.STOPPED, error = null, detail = if (force) "PRoot force-killed" else "PRoot shell terminated")
+                repo.log(vm.id, "INFO", "proot-backend", "Stopped PRoot process for '${vm.name}' (force=$force).")
+                _terminalSessions.update { list ->
+                    list.map { s ->
+                        if (s.vmId == vm.id) s.copy(connected = false, statusBanner = "Disconnected — environment stopped") else s
+                    }
+                }
+                if (processManager.processes.value.isEmpty() && _activeDownloadIds.value.isEmpty()) {
+                    VmForegroundService.stop(getApplication())
+                }
+                showMessage("Stopped ${vm.name}.")
+            } else {
+                stopVm(vm, force)
+            }
+        }
+    }
+
+    fun prepareUserspaceRootfs(vm: VmConfig) {
+        viewModelScope.launch {
+            showMessage("Extracting rootfs into isolated userspace layout...")
+            repo.prepareRootfsForVm(vm).fold(
+                onSuccess = { report ->
+                    withContext(Dispatchers.IO) {
+                        val destDir = report.preparedDirPath?.let { File(it) }
+                        if (destDir != null) {
+                            ensureMinimalFhsOverlay(destDir)
+                            val elf = inspectRootfsElfInternal(destDir)
+                            if (elf != null) {
+                                _envElfReports.update { it + (vm.id to elf) }
+                                _lastElfReport.value = elf
+                            }
+                        }
+                    }
+                    _storageSummary.value = repo.getStorageSummary()
+                    showMessage("RootFS ${report.status.label}: ${report.extractedFileCount} files (${report.elfArch}).")
+                },
+                onFailure = {
+                    showMessage(it.message ?: "RootFS preparation failed.")
+                },
+            )
+        }
+    }
+
+    fun inspectEnvElf(vm: VmConfig) {
+        viewModelScope.launch {
+            val spec = buildUserspaceSpec(vm)
+            val report = withContext(Dispatchers.IO) {
+                inspectRootfsElfInternal(File(spec.rootfsDirPath))
+            }
+            if (report == null) {
+                showMessage("No ELF binary found inside ${vm.name} rootfs yet. Extract/prepare RootFS first.")
+            } else {
+                _envElfReports.update { it + (vm.id to report) }
+                _lastElfReport.value = report
+                repo.log(vm.id, if (report.isArm64) "INFO" else "WARN", "elf-inspector", "${report.fileName}: ${report.architecture} · ${report.libcType.label} · ${report.compatibilityTier.label}")
+                showMessage("ELF: ${report.architecture} · ${report.libcType.label} (${report.compatibilityTier.label})")
+            }
+        }
+    }
+
+    fun importSharedFile(uri: Uri) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { container.apiBridges.importFileToShared(uri) }
+            res.fold(
+                onSuccess = { file ->
+                    _sharedFiles.value = withContext(Dispatchers.IO) { container.fsBridge.listSharedFiles() }
+                    repo.audit("storage-bridge", "SAF_IMPORT", true, "Imported '${file.name}' into /mnt/shared")
+                    showMessage("Imported '${file.name}' into /mnt/shared.")
+                },
+                onFailure = {
+                    showMessage(it.message ?: "Failed to import shared file.")
+                },
+            )
+        }
+    }
+
+    fun deleteSharedFile(file: File) {
+        viewModelScope.launch {
+            val deleted = withContext(Dispatchers.IO) { runCatching { file.delete() }.getOrDefault(false) }
+            _sharedFiles.value = withContext(Dispatchers.IO) { container.fsBridge.listSharedFiles() }
+            if (deleted) showMessage("Removed '${file.name}' from /mnt/shared.")
+        }
+    }
+
+    fun readClipboardToMessage() {
+        val text = container.apiBridges.readHostClipboardText()
+        if (text.isNullOrEmpty()) {
+            showMessage("Android clipboard is empty.")
+        } else {
+            showMessage("Clipboard read (${text.length} chars): ${text.take(40)}")
+        }
+    }
+
+    fun writeClipboardTest(text: String) {
+        val ok = container.apiBridges.writeHostClipboardText("Android Linux Subsystem", text)
+        showMessage(if (ok) "Copied to Android clipboard." else "Clipboard service unavailable.")
+    }
+
+    fun toggleNotificationBridge(enabled: Boolean) {
+        _notificationBridgeEnabled.value = enabled
+        viewModelScope.launch {
+            _bridgeStatus.value = withContext(Dispatchers.IO) { container.apiBridges.inspectStatus(enabled) }
+        }
+    }
+
+    fun toggleClipboardBridge(enabled: Boolean) {
+        _clipboardBridgeEnabled.value = enabled
+    }
+
+    private fun inspectRootfsElfInternal(rootfsDir: File): ElfInspectionReport? {
+        if (!rootfsDir.exists() || !rootfsDir.isDirectory) return null
+        val candidates = listOf(
+            File(rootfsDir, "bin/busybox"),
+            File(rootfsDir, "bin/sh"),
+            File(rootfsDir, "bin/bash"),
+            File(rootfsDir, "usr/bin/env"),
+            File(rootfsDir, "sbin/init"),
+        )
+        val target = candidates.firstOrNull { it.exists() && it.isFile && it.length() >= 64L } ?: return null
+        return ElfBinaryInspector.inspectFile(target)
+    }
+
+    private fun ensureMinimalFhsOverlay(rootfsDir: File) {
+        listOf("dev", "proc", "sys", "tmp", "mnt/shared", "etc", "root", "run", "var").forEach { rel ->
+            val d = File(rootfsDir, rel)
+            if (!d.exists()) d.mkdirs()
+        }
+        val resolv = File(rootfsDir, "etc/resolv.conf")
+        if (!resolv.exists()) {
+            resolv.writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+        }
+        val hosts = File(rootfsDir, "etc/hosts")
+        if (!hosts.exists()) {
+            hosts.writeText("127.0.0.1 localhost\n::1 localhost\n")
+        }
+    }
+
     fun importKernel(vm: VmConfig, uri: Uri) {
         viewModelScope.launch {
             showMessage("Validating ARM64 Linux kernel Image header...")
@@ -284,17 +594,7 @@ class AlsViewModel(
     }
 
     fun prepareRootfs(vm: VmConfig) {
-        viewModelScope.launch {
-            showMessage("Extracting and verifying rootfs archive safely...")
-            repo.prepareRootfsForVm(vm).fold(
-                onSuccess = { report ->
-                    showMessage("Rootfs ${report.status.label}: ${report.extractedFileCount} files (${report.elfArch}).")
-                },
-                onFailure = {
-                    showMessage(it.message ?: "Rootfs preparation failed.")
-                },
-            )
-        }
+        prepareUserspaceRootfs(vm)
     }
 
     fun startVm(vm: VmConfig) {
@@ -531,19 +831,60 @@ class AlsViewModel(
         }
     }
 
+    private fun createOrAttachUserspaceSession(vm: VmConfig): String {
+        val existing = _terminalSessions.value.firstOrNull { it.vmId == vm.id }
+        if (existing != null) {
+            _activeTerminalId.value = existing.id
+            return existing.id
+        }
+        val id = "term_${UUID.randomUUID().toString().take(6)}"
+        val session = TerminalSession(
+            id = id,
+            vmId = vm.id,
+            title = vm.name.take(14),
+            transport = "PRoot / Shared Android Kernel",
+            connected = false,
+            statusBanner = "Starting PRoot shell...",
+            lines = listOf(
+                TerminalLine(++lineSeq, "\u001B[1;36m${vm.name}\u001B[0m — ${RuntimeIdentity.EXECUTION_MODE_LABEL}", isSystem = true),
+            ),
+        )
+        _terminalSessions.update { it + session }
+        _activeTerminalId.value = id
+        return id
+    }
+
+    private fun markSessionConnected(sessionId: String, connected: Boolean, banner: String) {
+        _terminalSessions.update { sessions ->
+            sessions.map { s ->
+                if (s.id != sessionId) s else s.copy(connected = connected, statusBanner = banner)
+            }
+        }
+    }
+
+    private fun appendLineToSession(sessionId: String, text: String, isSystem: Boolean = false, isError: Boolean = false) {
+        _terminalSessions.update { sessions ->
+            sessions.map { s ->
+                if (s.id != sessionId) s else s.copy(
+                    lines = (s.lines + TerminalLine(++lineSeq, text, isSystem = isSystem, isError = isError)).takeLast(300),
+                )
+            }
+        }
+    }
+
     fun createTerminalSession(vm: VmConfig? = null) {
         val index = _terminalSessions.value.size + 1
         val id = "term_${UUID.randomUUID().toString().take(6)}"
         val session = TerminalSession(
             id = id,
             vmId = vm?.id,
-            title = vm?.name?.take(14) ?: "Console $index",
-            transport = "virtio-vsock / virtio-console",
+            title = vm?.name?.take(14) ?: "Shell $index",
+            transport = "PRoot / Shared Android Kernel",
             connected = false,
-            statusBanner = "Disconnected — no active guest kernel stream",
+            statusBanner = "Disconnected — start environment to attach PRoot shell",
             lines = listOf(
-                TerminalLine(++lineSeq, "\u001B[1;36mSession $index\u001B[0m created for ${vm?.name ?: "unattached host view"}", isSystem = true),
-                TerminalLine(++lineSeq, "Waiting for live virtio-vsock / virtio-console stream from a running VM.", isSystem = true),
+                TerminalLine(++lineSeq, "\u001B[1;36mSession $index\u001B[0m created for ${vm?.name ?: "unattached shell view"}", isSystem = true),
+                TerminalLine(++lineSeq, "Tip: test commands once attached: uname -m, uname -r (host kernel), cat /etc/os-release, id, pwd, ls /, ps", isSystem = true),
             ),
         )
         _terminalSessions.update { it + session }
@@ -566,19 +907,32 @@ class AlsViewModel(
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return
         val activeId = _activeTerminalId.value
+        val activeSession = _terminalSessions.value.firstOrNull { it.id == activeId } ?: return
+        val envId = activeSession.vmId
+        if (activeSession.connected && envId != null && processManager.isRunning(envId)) {
+            appendLineToSession(activeId, "\u001B[90m$ $trimmed\u001B[0m")
+            val sendRes = processManager.sendInput(envId, trimmed)
+            if (sendRes.isFailure) {
+                appendLineToSession(
+                    activeId,
+                    "\u001B[31m[WRITE FAILED]\u001B[0m ${sendRes.exceptionOrNull()?.message}",
+                    isError = true,
+                )
+            }
+            return
+        }
         _terminalSessions.update { sessions ->
             sessions.map { session ->
                 if (session.id != activeId) session
                 else {
-                    val newLines = mutableListOf<TerminalLine>()
-                    newLines += TerminalLine(++lineSeq, "\u001B[90m> $trimmed\u001B[0m")
-                    if (!session.connected) {
-                        newLines += TerminalLine(
+                    val newLines = listOf(
+                        TerminalLine(++lineSeq, "\u001B[90m> $trimmed\u001B[0m"),
+                        TerminalLine(
                             ++lineSeq,
-                            "\u001B[31m[DISCONNECTED]\u001B[0m Cannot send input: no ARM64 guest VM shell is attached. No simulated shell output is returned.",
+                            "\u001B[31m[DISCONNECTED]\u001B[0m No live PRoot shell process is attached. No simulated shell output is returned. Bundle ARM64 proot and start an environment from Envs.",
                             isError = true,
-                        )
-                    }
+                        ),
+                    )
                     session.copy(lines = (session.lines + newLines).takeLast(300))
                 }
             }
@@ -590,7 +944,13 @@ class AlsViewModel(
         _terminalSessions.update { sessions ->
             sessions.map { s ->
                 if (s.id != activeId) s else s.copy(
-                    lines = listOf(TerminalLine(++lineSeq, "Buffer cleared. Still disconnected from guest VM.", isSystem = true)),
+                    lines = listOf(
+                        TerminalLine(
+                            ++lineSeq,
+                            if (s.connected) "Buffer cleared. PRoot shell remains attached." else "Buffer cleared. Disconnected from PRoot shell.",
+                            isSystem = true,
+                        ),
+                    ),
                 )
             }
         }
@@ -628,6 +988,11 @@ class AlsViewModel(
                 }
             }
         }
+    }
+
+    override fun onCleared() {
+        processManager.stopAll()
+        super.onCleared()
     }
 
     class Factory(

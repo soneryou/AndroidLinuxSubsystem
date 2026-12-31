@@ -16,14 +16,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material.icons.outlined.Album
+import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Settings
@@ -57,6 +59,7 @@ import org.androidlinux.subsystem.ui.screens.CreateVmDialog
 import org.androidlinux.subsystem.ui.screens.DashboardScreen
 import org.androidlinux.subsystem.ui.screens.DesktopDisplayScreen
 import org.androidlinux.subsystem.ui.screens.DistroManagerScreen
+import org.androidlinux.subsystem.ui.screens.FilesBridgeScreen
 import org.androidlinux.subsystem.ui.screens.IsoManagerScreen
 import org.androidlinux.subsystem.ui.screens.SettingsScreen
 import org.androidlinux.subsystem.ui.screens.TerminalScreen
@@ -74,16 +77,29 @@ private data class NavTab(
 private val primaryTabs = listOf(
     NavTab(AppDestination.Home, "Home", Icons.Filled.Home, Icons.Outlined.Home, "nav_home"),
     NavTab(AppDestination.Distros, "Distros", Icons.Filled.Layers, Icons.Outlined.Layers, "nav_distros"),
-    NavTab(AppDestination.Vms, "VMs", Icons.Filled.Dns, Icons.Outlined.Dns, "nav_vms"),
+    NavTab(AppDestination.Vms, "Envs", Icons.Filled.Dns, Icons.Outlined.Dns, "nav_vms"),
     NavTab(AppDestination.Terminal, "Term", Icons.Filled.Terminal, Icons.Outlined.Terminal, "nav_terminal"),
-    NavTab(AppDestination.IsoManager, "ISO", Icons.Filled.Album, Icons.Outlined.Album, "nav_iso"),
+    NavTab(AppDestination.Files, "Files", Icons.Filled.FolderOpen, Icons.Outlined.FolderOpen, "nav_files"),
     NavTab(AppDestination.Settings, "More", Icons.Filled.Settings, Icons.Outlined.Settings, "nav_settings"),
+)
+
+private val railTabs = primaryTabs.dropLast(1) + listOf(
+    NavTab(AppDestination.DesktopDisplay, "Desktop", Icons.Filled.DesktopWindows, Icons.Outlined.DesktopWindows, "nav_desktop"),
+    primaryTabs.last(),
 )
 
 @Composable
 fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val capabilities by viewModel.capabilities.collectAsStateWithLifecycle()
+    val userspaceCompat by viewModel.userspaceCompat.collectAsStateWithLifecycle()
+    val bridgeStatus by viewModel.bridgeStatus.collectAsStateWithLifecycle()
+    val runningProcesses by viewModel.runningProcesses.collectAsStateWithLifecycle()
+    val sharedFiles by viewModel.sharedFiles.collectAsStateWithLifecycle()
+    val envBackends by viewModel.envBackends.collectAsStateWithLifecycle()
+    val envElfReports by viewModel.envElfReports.collectAsStateWithLifecycle()
+    val notificationBridgeEnabled by viewModel.notificationBridgeEnabled.collectAsStateWithLifecycle()
+    val clipboardBridgeEnabled by viewModel.clipboardBridgeEnabled.collectAsStateWithLifecycle()
     val storageSummary by viewModel.storageSummary.collectAsStateWithLifecycle()
     val vms by viewModel.vms.collectAsStateWithLifecycle()
     val isos by viewModel.isos.collectAsStateWithLifecycle()
@@ -148,6 +164,14 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
         kernelTargetVm = null
     }
 
+    val sharedFilePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importSharedFile(uri)
+        }
+    }
+
     AndroidLinuxSubsystemTheme(darkTheme = isDark) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useRail = maxWidth >= 600.dp
@@ -201,7 +225,7 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
                             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                             modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars),
                         ) {
-                            primaryTabs.forEach { tab ->
+                            railTabs.forEach { tab ->
                                 val selected = activeDestination == tab.destination
                                 NavigationRailItem(
                                     selected = selected,
@@ -223,6 +247,9 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
                         when (activeDestination) {
                             AppDestination.Home -> DashboardScreen(
                                 capabilities = capabilities,
+                                userspaceCompat = userspaceCompat,
+                                bridgeStatus = bridgeStatus,
+                                runningProcesses = runningProcesses,
                                 storageSummary = storageSummary,
                                 vms = vms,
                                 catalog = viewModel.catalog,
@@ -233,9 +260,6 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
                                 onCreateVmQuick = {
                                     createVmInitialDistroId = "alpine-arm64"
                                     showCreateVmDialog = true
-                                },
-                                onImportIsoQuick = {
-                                    isoPickerLauncher.launch(arrayOf("application/octet-stream", "application/x-iso9660-image", "*/*"))
                                 },
                                 onOpenVm = { vm ->
                                     viewModel.selectVmDetail(vm.id)
@@ -263,16 +287,20 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
                                 isos = isos,
                                 logs = recentLogs,
                                 capabilities = capabilities,
+                                userspaceCompat = userspaceCompat,
+                                runningProcesses = runningProcesses,
+                                envBackends = envBackends,
+                                envElfReports = envElfReports,
                                 selectedVmId = selectedVmId,
-                                evaluateDiagnostics = { vm -> viewModel.evaluateDiagnostics(vm, capabilities) },
+                                buildProotArgvPreview = { vm -> viewModel.buildProotArgvPreview(vm) },
                                 onSelectVm = { viewModel.selectVmDetail(it) },
                                 onCreateVmClick = {
                                     createVmInitialDistroId = "alpine-arm64"
                                     showCreateVmDialog = true
                                 },
-                                onStartVm = { viewModel.startVm(it) },
-                                onStopVm = { vm, force -> viewModel.stopVm(vm, force) },
-                                onRestartVm = { viewModel.restartVm(it) },
+                                onStartEnvironment = { viewModel.startUserspaceShell(it) },
+                                onStopEnvironment = { vm, force -> viewModel.stopUserspaceEnv(vm, force) },
+                                onRestartVm = { viewModel.startUserspaceShell(it) },
                                 onResizeDisk = { vm, size -> viewModel.resizeVmDisk(vm, size) },
                                 onDeleteVm = { viewModel.deleteVm(it) },
                                 onExportConfig = { vm ->
@@ -283,11 +311,9 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
                                     viewModel.createTerminalSession(vm)
                                     viewModel.navigateTo(AppDestination.Terminal)
                                 },
-                                onImportKernel = { vm ->
-                                    kernelTargetVm = vm
-                                    kernelPickerLauncher.launch(arrayOf("*/*"))
-                                },
-                                onPrepareRootfs = { vm -> viewModel.prepareRootfs(vm) },
+                                onPrepareRootfs = { vm -> viewModel.prepareUserspaceRootfs(vm) },
+                                onInspectElf = { vm -> viewModel.inspectEnvElf(vm) },
+                                onChangeUserspaceBackend = { envId, bt -> viewModel.setUserspaceBackend(envId, bt) },
                                 onChangeBackend = { vm, backend -> viewModel.changeVmBackend(vm, backend) },
                             )
 
@@ -300,6 +326,18 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
                                 onSubmitInput = { viewModel.submitTerminalInput(it) },
                                 onClearBuffer = { viewModel.clearActiveTerminal() },
                                 onOpenCompatibility = { viewModel.navigateTo(AppDestination.Compatibility) },
+                            )
+
+                            AppDestination.Files -> FilesBridgeScreen(
+                                sharedStoragePath = viewModel.sharedStoragePath,
+                                sharedFiles = sharedFiles,
+                                bridgeStatus = bridgeStatus,
+                                procSysPolicy = viewModel.procSysPolicy,
+                                onImportSharedFile = { sharedFilePickerLauncher.launch(arrayOf("*/*")) },
+                                onDeleteSharedFile = { viewModel.deleteSharedFile(it) },
+                                onReadClipboard = { viewModel.readClipboardToMessage() },
+                                onWriteClipboardTest = { viewModel.writeClipboardTest(it) },
+                                onOpenIsoManager = { viewModel.navigateTo(AppDestination.IsoManager) },
                             )
 
                             AppDestination.IsoManager -> IsoManagerScreen(
@@ -318,6 +356,10 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
                                 capabilities = capabilities,
                                 storageSummary = storageSummary,
                                 auditLogs = auditLogs,
+                                notificationBridgeEnabled = notificationBridgeEnabled,
+                                clipboardBridgeEnabled = clipboardBridgeEnabled,
+                                onToggleNotificationBridge = { viewModel.toggleNotificationBridge(it) },
+                                onToggleClipboardBridge = { viewModel.toggleClipboardBridge(it) },
                                 onUpdateTheme = { viewModel.updateTheme(it) },
                                 onUpdateDefaults = { r, c, p -> viewModel.updateDefaults(r, c, p) },
                                 onUpdateGuards = { t, b, d -> viewModel.updateGuards(t, b, d) },
@@ -332,6 +374,7 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
                             )
 
                             AppDestination.Compatibility -> CompatibilityScreen(
+                                userspaceCompat = userspaceCompat,
                                 capabilities = capabilities,
                                 isRefreshing = isRefreshing,
                                 onRefresh = { viewModel.refreshSystemState() },

@@ -94,9 +94,9 @@ fun DesktopDisplayScreen(
                     )
                 }
                 Column {
-                    Text("Native Desktop Display", style = MaterialTheme.typography.titleLarge)
+                    Text("Linux Desktop Display", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        text = "virtio-gpu → virglrenderer → ANGLE → SurfaceView",
+                        text = "X11 / Wayland → Graphics Bridge → SurfaceView",
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                         color = cs.onSurfaceVariant,
                     )
@@ -176,17 +176,17 @@ fun DesktopDisplayScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = "No Active Framebuffer Stream",
+                        text = "No Active Display Stream",
                         style = MaterialTheme.typography.titleMedium,
                         color = Color(0xFFE6EDF5),
                     )
                     Text(
-                        text = "SurfaceView active (${surfaceW}×${surfaceH} px). Target guest: $selectedResolution (XFCE / LXQt).",
+                        text = "SurfaceView ready (${surfaceW}×${surfaceH} px). Target desktop: $selectedResolution (XFCE / LXQt).",
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                         color = Color(0xFFB5C3D4),
                     )
                     Text(
-                        text = "Not using VNC or SPICE as primary display.",
+                        text = "Planned: X11/Wayland server (Termux:X11 / Weston) after terminal runtime is stable.",
                         style = MaterialTheme.typography.labelSmall,
                         color = cs.primary,
                     )
@@ -234,8 +234,8 @@ fun DesktopDisplayScreen(
 
                 item {
                     SectionHeader(
-                        title = "Graphics Pipeline Readiness",
-                        subtitle = "Phase 2 capability-detected stages",
+                        title = "Graphics Bridge Readiness",
+                        subtitle = "Phase 3 X11 / Wayland compatibility stages (deferred until terminal works)",
                     )
                 }
 
@@ -248,22 +248,22 @@ fun DesktopDisplayScreen(
                 }
                 item {
                     PipelineStageCard(
-                        stage = "2. Host GPU (Vulkan / GLES)",
-                        detail = capabilities?.let { "GLES ${it.glEsVersion} · Vulkan ${it.vulkanVersion ?: "Unavailable"}" } ?: "Probing...",
-                        status = if (capabilities?.hasVulkan == true) CheckStatus.PASS else CheckStatus.WARN,
+                        stage = "2. Host Graphics API (GLES / Vulkan)",
+                        detail = capabilities?.let { "GLES ${it.glEsVersion} · Vulkan ${it.vulkanVersion ?: "Unavailable"} (software fallback always supported)" } ?: "Probing...",
+                        status = if (capabilities?.hasVulkan == true) CheckStatus.PASS else CheckStatus.INFO,
                     )
                 }
                 item {
                     PipelineStageCard(
-                        stage = "3. virglrenderer Native Bridge",
-                        detail = if (capabilities?.virglLibraryLoaded == true) "libvirglrenderer.so loaded." else "libvirglrenderer.so not bundled yet (Phase 2 native build).",
-                        status = if (capabilities?.virglLibraryLoaded == true) CheckStatus.PASS else CheckStatus.WARN,
+                        stage = "3. X11 / Wayland Compatibility Server",
+                        detail = "Integration target: Termux:X11 or Weston socket bridge. Hardware GPU acceleration is NOT claimed until validated on device.",
+                        status = CheckStatus.WARN,
                     )
                 }
                 item {
                     PipelineStageCard(
-                        stage = "4. Guest virtio-gpu (XFCE / LXQt)",
-                        detail = "Requires running ARM64 guest VM with DRM virtio-gpu kernel driver enabled.",
+                        stage = "4. Lightweight Desktop (XFCE / LXQt)",
+                        detail = "Install inside a working PRoot userspace environment once live terminal execution is validated.",
                         status = CheckStatus.INFO,
                     )
                 }

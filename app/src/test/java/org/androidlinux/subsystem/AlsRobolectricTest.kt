@@ -141,4 +141,19 @@ class AlsRobolectricTest {
         helper.close()
         dbFile.delete()
     }
+
+    @Test
+    fun `compatibility engine reports avf independence and syscall matrix`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fsBridge = org.androidlinux.subsystem.runtime.fs.FilesystemBridge(context.filesDir)
+        val report = org.androidlinux.subsystem.runtime.compat.CompatibilityEngine(context, fsBridge).inspect()
+
+        val avfCheck = report.checks.firstOrNull { it.id == "avf_independence" }
+        assertTrue("Expected avf_independence check", avfCheck != null)
+        assertEquals("PASS", avfCheck?.status)
+        assertTrue(report.hostKernel.isSharedAndroidKernel)
+        assertTrue(report.hostKernel.osVersion.isNotBlank())
+        assertTrue(report.syscallMatrix.size >= 6)
+        assertTrue(report.checks.any { it.id == "proot_backend" })
+    }
 }

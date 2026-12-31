@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import org.androidlinux.subsystem.core.model.CheckStatus
 import org.androidlinux.subsystem.core.model.CompatibilityLevel
 import org.androidlinux.subsystem.core.model.VmStatus
+import org.androidlinux.subsystem.runtime.model.CompatibilityTier
 import org.androidlinux.subsystem.ui.theme.JetBrainsMonoFontFamily
 import org.androidlinux.subsystem.ui.theme.LocalAlsSemantics
 
@@ -139,6 +140,34 @@ fun CompatibilityPill(level: CompatibilityLevel, modifier: Modifier = Modifier) 
         CompatibilityLevel.UNSUPPORTED -> cs.error to cs.errorContainer
     }
     StatusPill(text = level.label, color = fg, containerColor = bg, modifier = modifier)
+}
+
+@Composable
+fun UserspaceTierPill(tier: CompatibilityTier, modifier: Modifier = Modifier) {
+    val sem = LocalAlsSemantics.current
+    val cs = MaterialTheme.colorScheme
+    val (fg, bg) = when (tier) {
+        CompatibilityTier.NATIVE_COMPATIBLE,
+        CompatibilityTier.PROOT_COMPATIBLE -> sem.success to sem.successContainer
+        CompatibilityTier.BRIDGE_COMPATIBLE -> sem.info to sem.infoContainer
+        CompatibilityTier.PARTIALLY_COMPATIBLE -> sem.warning to sem.warningContainer
+        CompatibilityTier.UNSUPPORTED -> cs.error to cs.errorContainer
+    }
+    StatusPill(text = tier.label, color = fg, containerColor = bg, modifier = modifier)
+}
+
+@Composable
+fun StatusCodePill(status: String, modifier: Modifier = Modifier) {
+    val sem = LocalAlsSemantics.current
+    val cs = MaterialTheme.colorScheme
+    val upper = status.uppercase()
+    val (fg, bg) = when (upper) {
+        "PASS", "READY", "ACTIVE", "ON" -> sem.success to sem.successContainer
+        "WARN", "EXPERIMENTAL", "PARTIAL" -> sem.warning to sem.warningContainer
+        "FAIL", "UNSUPPORTED", "ERROR", "BLOCKED" -> cs.error to cs.errorContainer
+        else -> sem.info to sem.infoContainer
+    }
+    StatusPill(text = upper, color = fg, containerColor = bg, modifier = modifier)
 }
 
 @Composable

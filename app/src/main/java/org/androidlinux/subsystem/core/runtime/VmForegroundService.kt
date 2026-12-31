@@ -47,8 +47,8 @@ class VmForegroundService : Service() {
                 acquireWakeLock(timeoutMs = 30 * 60 * 1000L)
             }
             ACTION_START_VM -> {
-                val label = intent.getStringExtra(EXTRA_LABEL) ?: "Virtual Machine"
-                startForeground(NOTIFICATION_ID, buildNotification("Active VM: $label", "Monitoring lifecycle and thermal limits"))
+                val label = intent.getStringExtra(EXTRA_LABEL) ?: "Linux Environment"
+                startForeground(NOTIFICATION_ID, buildNotification("Running: $label", "PRoot userspace on shared Android kernel"))
                 acquireWakeLock(timeoutMs = 60 * 60 * 1000L)
             }
             else -> {
@@ -129,6 +129,14 @@ class VmForegroundService : Service() {
                     description = context.getString(R.string.notification_channel_download_desc)
                 },
             )
+        }
+
+        fun startForEnvironment(context: Context, label: String) {
+            val intent = Intent(context, VmForegroundService::class.java).apply {
+                action = ACTION_START_VM
+                putExtra(EXTRA_LABEL, label)
+            }
+            runCatching { ContextCompat.startForegroundService(context, intent) }
         }
 
         fun startForDownload(context: Context, label: String) {

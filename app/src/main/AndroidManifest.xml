@@ -47,14 +47,14 @@
             </intent-filter>
         </activity>
 
-        <!-- Foreground Service hosting active VM lifecycle sessions and verified image downloads -->
+        <!-- Foreground Service hosting active Linux userspace runtime sessions and verified rootfs operations -->
         <service
-            android:name="org.androidlinux.subsystem.runtime.VmForegroundService"
+            android:name="org.androidlinux.subsystem.core.runtime.VmForegroundService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Runs user-initiated ARM64 Linux virtual machine lifecycle sessions and verified disk image operations." />
+                android:value="Runs user-initiated ARM64 Linux userspace runtime sessions (PRoot on shared Android kernel) and verified rootfs/image downloads." />
         </service>
 
     </application>

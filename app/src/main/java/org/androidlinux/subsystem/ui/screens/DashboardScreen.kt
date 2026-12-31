@@ -23,11 +23,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Album
 import androidx.compose.material.icons.outlined.DesktopWindows
-import androidx.compose.material.icons.outlined.DeveloperBoard
 import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Storage
@@ -61,19 +60,22 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
-import org.androidlinux.subsystem.core.model.CompatibilityLevel
 import org.androidlinux.subsystem.core.model.DeviceCapabilities
 import org.androidlinux.subsystem.core.model.DistroCatalogItem
 import org.androidlinux.subsystem.core.model.VmConfig
 import org.androidlinux.subsystem.core.model.VmLogEntry
-import org.androidlinux.subsystem.core.model.VmStatus
 import org.androidlinux.subsystem.core.storage.StorageSummary
+import org.androidlinux.subsystem.runtime.model.BridgeStatus
+import org.androidlinux.subsystem.runtime.model.CompatibilityTier
+import org.androidlinux.subsystem.runtime.model.LinuxProcessInfo
+import org.androidlinux.subsystem.runtime.model.RuntimeIdentity
+import org.androidlinux.subsystem.runtime.model.UserspaceCompatibilityReport
 import org.androidlinux.subsystem.ui.AppDestination
 import org.androidlinux.subsystem.ui.components.AlsCard
-import org.androidlinux.subsystem.ui.components.CompatibilityPill
 import org.androidlinux.subsystem.ui.components.MetricTile
 import org.androidlinux.subsystem.ui.components.SectionHeader
 import org.androidlinux.subsystem.ui.components.StatusPill
+import org.androidlinux.subsystem.ui.components.UserspaceTierPill
 import org.androidlinux.subsystem.ui.components.VmStatusPill
 import org.androidlinux.subsystem.ui.components.formatBytes
 import org.androidlinux.subsystem.ui.theme.JetBrainsMonoFontFamily
@@ -82,6 +84,9 @@ import org.androidlinux.subsystem.ui.theme.LocalAlsSemantics
 @Composable
 fun DashboardScreen(
     capabilities: DeviceCapabilities?,
+    userspaceCompat: UserspaceCompatibilityReport?,
+    bridgeStatus: BridgeStatus?,
+    runningProcesses: List<LinuxProcessInfo>,
     storageSummary: StorageSummary?,
     vms: List<VmConfig>,
     catalog: List<DistroCatalogItem>,
@@ -90,14 +95,11 @@ fun DashboardScreen(
     onRefresh: () -> Unit,
     onNavigate: (AppDestination) -> Unit,
     onCreateVmQuick: () -> Unit,
-    onImportIsoQuick: () -> Unit,
     onOpenVm: (VmConfig) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val sem = LocalAlsSemantics.current
-    val runningCount = vms.count { it.status == VmStatus.RUNNING }
-    val allocatedRamMb = vms.sumOf { it.ramMb }
-    val allocatedCores = vms.sumOf { it.cpuCores }
+    val activeShellCount = runningProcesses.count { it.isAlive }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -127,7 +129,7 @@ fun DashboardScreen(
                         .aspectRatio(16f / 9f),
                 )
 
-                // Dark scrim ensuring crisp contrast over the generated 3D silicon artwork
+                // Dark scrim ensuring crisp contrast over the generated artwork
                 Box(
                     modifier = Modifier
                         .matchParentSize()
@@ -152,7 +154,7 @@ fun DashboardScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         StatusPill(
-                            text = "ARM64 · AVF / pKVM",
+                            text = "ARM64 · Shared Kernel",
                             color = cs.primary,
                             containerColor = Color(0xCC0A1F1B),
                         )
@@ -185,7 +187,13 @@ fun DashboardScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "Hardware-isolated ARM64 Linux virtual machines with Apache-2.0 open architecture.",
+                            text = RuntimeIdentity.EXECUTION_MODE_LABEL,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = cs.primary,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "PRoot userspace runtime on the existing Android Linux kernel — no root, AVF, or pKVM required.",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFFB5C3D4),
                             maxLines = 2,
@@ -196,15 +204,16 @@ fun DashboardScreen(
             }
         }
 
-        // Device Compatibility Banner
+        // Host Compatibility Banner (Userspace Mode — AVF/pKVM NOT required)
         item {
             AlsCard(
                 onClick = { onNavigate(AppDestination.Compatibility) },
                 containerColor = cs.surfaceContainer,
-                borderColor = when (capabilities?.overallLevel) {
-                    CompatibilityLevel.FULLY_SUPPORTED -> sem.success.copy(alpha = 0.45f)
-                    CompatibilityLevel.PARTIALLY_SUPPORTED -> sem.warning.copy(alpha = 0.45f)
-                    CompatibilityLevel.EXPERIMENTAL_SUPPORT -> sem.info.copy(alpha = 0.45f)
+                borderColor = when (userspaceCompat?.overallTier) {
+                    CompatibilityTier.NATIVE_COMPATIBLE,
+                    CompatibilityTier.PROOT_COMPATIBLE -> sem.success.copy(alpha = 0.45f)
+                    CompatibilityTier.PARTIALLY_COMPATIBLE -> sem.warning.copy(alpha = 0.45f)
+                    CompatibilityTier.BRIDGE_COMPATIBLE -> sem.info.copy(alpha = 0.45f)
                     else -> cs.error.copy(alpha = 0.45f)
                 },
                 modifier = Modifier.testTag("compatibility_summary_card"),
@@ -227,25 +236,25 @@ fun DashboardScreen(
                         )
                         Column {
                             Text(
-                                text = "Virtualization Readiness",
+                                text = "Host Compatibility",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = cs.onSurface,
                             )
                             Text(
-                                text = capabilities?.let { "${it.manufacturer} ${it.deviceModel} · API ${it.apiLevel}" }
-                                    ?: "Inspecting device capabilities...",
+                                text = userspaceCompat?.let { "Android ${it.androidVersion} (API ${it.apiLevel}) · Kernel ${it.hostKernel.osVersion}" }
+                                    ?: "Inspecting shared Android kernel...",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = cs.onSurfaceVariant,
                             )
                         }
                     }
-                    capabilities?.let {
-                        CompatibilityPill(level = it.overallLevel)
+                    userspaceCompat?.let {
+                        UserspaceTierPill(tier = it.overallTier)
                     }
                 }
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = capabilities?.summary ?: "Running runtime AVF, pKVM, /dev/kvm, and crosvm probes...",
+                    text = userspaceCompat?.summary ?: "Checking ARM64 ABI, PRoot binary, seccomp, and SELinux sandbox boundaries...",
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.onSurfaceVariant,
                 )
@@ -255,7 +264,7 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = "Inspect full compatibility report",
+                        text = "Inspect syscall matrix & compatibility report",
                         style = MaterialTheme.typography.labelLarge,
                         color = cs.primary,
                     )
@@ -269,42 +278,42 @@ fun DashboardScreen(
             }
         }
 
-        // Live Resource & VM Telemetry Grid
+        // Userspace Telemetry Grid
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     MetricTile(
-                        label = "Virtual Machines",
+                        label = "Environments",
                         value = "${vms.size}",
-                        detail = "$runningCount running",
+                        detail = "${vms.count { it.rootfsPreparedPath != null }} rootfs ready",
                         icon = Icons.Rounded.Dns,
                         accentColor = cs.primary,
                         modifier = Modifier.weight(1f),
                     )
                     MetricTile(
-                        label = "Allocated RAM",
-                        value = "${allocatedRamMb} MB",
-                        detail = capabilities?.let { "${it.availableRamMb} MB free" } ?: "Measuring...",
-                        icon = Icons.Outlined.Memory,
+                        label = "Active Shells",
+                        value = "$activeShellCount",
+                        detail = if (userspaceCompat?.prootExecutable == true) "PRoot ready" else "PRoot not bundled",
+                        icon = Icons.Outlined.Terminal,
                         accentColor = cs.secondary,
                         modifier = Modifier.weight(1f),
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     MetricTile(
-                        label = "Assigned vCPUs",
-                        value = "$allocatedCores",
-                        detail = capabilities?.let { "${it.cpuCores} host cores" } ?: "Measuring...",
-                        icon = Icons.Outlined.DeveloperBoard,
-                        accentColor = sem.warning,
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricTile(
-                        label = "App Storage",
+                        label = "RootFS Storage",
                         value = storageSummary?.let { formatBytes(it.vmsDirBytes + it.distrosDirBytes + it.isosDirBytes) } ?: "0 B",
                         detail = storageSummary?.let { "${formatBytes(it.deviceAvailableBytes)} free" } ?: "Measuring...",
                         icon = Icons.Outlined.Storage,
                         accentColor = sem.info,
+                        modifier = Modifier.weight(1f),
+                    )
+                    MetricTile(
+                        label = "Bridge Status",
+                        value = bridgeStatus?.networkTransport ?: "—",
+                        detail = if (bridgeStatus?.storageReady == true) "SAF /mnt/shared OK" else "Initializing",
+                        icon = Icons.Outlined.Hub,
+                        accentColor = sem.warning,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -314,7 +323,7 @@ fun DashboardScreen(
         // Quick Actions
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SectionHeader(title = "Quick Actions", subtitle = "Zero simulated states · real host operations")
+                SectionHeader(title = "Quick Actions", subtitle = "No root · No AVF/pKVM required · Real host operations")
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     QuickActionButton(
                         label = stringResource(R.string.action_create_vm),
@@ -349,28 +358,28 @@ fun DashboardScreen(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     QuickActionButton(
-                        label = stringResource(R.string.action_import_iso),
-                        icon = Icons.Outlined.Album,
+                        label = stringResource(R.string.action_open_files),
+                        icon = Icons.Outlined.FolderOpen,
                         accent = sem.warning,
-                        onClick = onImportIsoQuick,
-                        modifier = Modifier.weight(1f).testTag("quick_import_iso"),
+                        onClick = { onNavigate(AppDestination.Files) },
+                        modifier = Modifier.weight(1f).testTag("quick_open_files"),
                     )
                     QuickActionButton(
-                        label = stringResource(R.string.action_manage_vms),
+                        label = stringResource(R.string.action_host_compat),
                         icon = Icons.Rounded.Layers,
                         accent = cs.primary,
-                        onClick = { onNavigate(AppDestination.Vms) },
-                        modifier = Modifier.weight(1f).testTag("quick_manage_vms"),
+                        onClick = { onNavigate(AppDestination.Compatibility) },
+                        modifier = Modifier.weight(1f).testTag("quick_host_compat"),
                     )
                 }
             }
         }
 
-        // Installed Virtual Machines Snapshot
+        // Configured Linux Environments Snapshot
         item {
             SectionHeader(
-                title = "Installed Virtual Machines",
-                subtitle = "${catalog.size} official ARM64 distributions in catalog",
+                title = "Linux Environments",
+                subtitle = "${catalog.size} official ARM64 distributions (musl & glibc isolated)",
                 trailing = {
                     TextButton(onClick = { onNavigate(AppDestination.Vms) }) {
                         Text("View all")
@@ -383,13 +392,13 @@ fun DashboardScreen(
             item {
                 AlsCard(containerColor = cs.surfaceContainerLow) {
                     Text(
-                        text = "No virtual machines configured yet",
+                        text = "No Linux environments configured yet",
                         style = MaterialTheme.typography.titleMedium,
                         color = cs.onSurface,
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Create an ARM64 virtual machine to allocate a confined virtual disk image and run AVF/pKVM preflight diagnostics.",
+                        text = "Create an isolated ARM64 Linux environment (Alpine minirootfs recommended first) to prepare a rootfs and inspect ELF compatibility.",
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant,
                     )
@@ -400,12 +409,13 @@ fun DashboardScreen(
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Create First VM")
+                        Text("Create First Environment")
                     }
                 }
             }
         } else {
             items(vms.take(3), key = { it.id }) { vm ->
+                val isShellRunning = runningProcesses.any { it.envId == vm.id && it.isAlive }
                 AlsCard(
                     onClick = { onOpenVm(vm) },
                     modifier = Modifier.testTag("dashboard_vm_${vm.id}"),
@@ -424,7 +434,7 @@ fun DashboardScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${vm.distroName} · ${vm.virtualizationMode.shortLabel} · ${vm.ramMb} MB · ${vm.cpuCores} vCPU",
+                                text = "${vm.distroName} · PRoot Userspace · ${if (vm.distroId.contains("alpine", true)) "musl" else "glibc"}${if (isShellRunning) " · Live PID" else ""}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = cs.onSurfaceVariant,
                             )
@@ -437,7 +447,7 @@ fun DashboardScreen(
 
         // Recent Activity / Real Telemetry Log
         item {
-            SectionHeader(title = "Recent System Activity", subtitle = "Real runtime probe and lifecycle logs")
+            SectionHeader(title = "Recent System Activity", subtitle = "Real runtime probe and environment logs")
         }
 
         item {
@@ -481,10 +491,10 @@ fun DashboardScreen(
             }
         }
 
-        // Subtle Footer Honesty Note
+        // Footer Honesty Note
         item {
             Text(
-                text = "Thermal: ${capabilities?.thermalStatusLabel ?: "—"} · Battery: ${capabilities?.batteryPercent?.takeIf { it >= 0 }?.let { "$it%" } ?: "—"} · Net: ${capabilities?.networkTransport ?: "—"} · Apache-2.0",
+                text = "Shared Kernel: ${userspaceCompat?.hostKernel?.osVersion ?: "—"} · Thermal: ${capabilities?.thermalStatusLabel ?: "—"} · Battery: ${capabilities?.batteryPercent?.takeIf { it >= 0 }?.let { "$it%" } ?: "—"} · Apache-2.0",
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                 color = cs.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp, bottom = 12.dp),

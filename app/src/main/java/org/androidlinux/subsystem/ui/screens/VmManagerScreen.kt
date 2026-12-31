@@ -74,9 +74,16 @@ import org.androidlinux.subsystem.core.model.VmConfig
 import org.androidlinux.subsystem.core.model.VmLogEntry
 import org.androidlinux.subsystem.core.model.VmStatus
 import org.androidlinux.subsystem.core.security.SecurityUtils
+import org.androidlinux.subsystem.runtime.model.ElfInspectionReport
+import org.androidlinux.subsystem.runtime.model.InitStrategy
+import org.androidlinux.subsystem.runtime.model.LibcType
+import org.androidlinux.subsystem.runtime.model.LinuxProcessInfo
+import org.androidlinux.subsystem.runtime.model.UserspaceBackendType
+import org.androidlinux.subsystem.runtime.model.UserspaceCompatibilityReport
 import org.androidlinux.subsystem.ui.components.AlsCard
 import org.androidlinux.subsystem.ui.components.EmptyStatePanel
 import org.androidlinux.subsystem.ui.components.SectionHeader
+import org.androidlinux.subsystem.ui.components.StatusCodePill
 import org.androidlinux.subsystem.ui.components.StatusPill
 import org.androidlinux.subsystem.ui.components.VmStatusPill
 import org.androidlinux.subsystem.ui.theme.JetBrainsMonoFontFamily
@@ -90,19 +97,24 @@ fun VmManagerScreen(
     isos: List<IsoRecord>,
     logs: List<VmLogEntry>,
     capabilities: DeviceCapabilities?,
+    userspaceCompat: UserspaceCompatibilityReport?,
+    runningProcesses: List<LinuxProcessInfo>,
+    envBackends: Map<String, UserspaceBackendType>,
+    envElfReports: Map<String, ElfInspectionReport>,
     selectedVmId: String?,
-    evaluateDiagnostics: (VmConfig) -> List<DiagnosticIssue>,
+    buildProotArgvPreview: (VmConfig) -> List<String>,
     onSelectVm: (String?) -> Unit,
     onCreateVmClick: () -> Unit,
-    onStartVm: (VmConfig) -> Unit,
-    onStopVm: (VmConfig, Boolean) -> Unit,
+    onStartEnvironment: (VmConfig) -> Unit,
+    onStopEnvironment: (VmConfig, Boolean) -> Unit,
     onRestartVm: (VmConfig) -> Unit,
     onResizeDisk: (VmConfig, Int) -> Unit,
     onDeleteVm: (VmConfig) -> Unit,
     onExportConfig: (VmConfig) -> Unit,
     onOpenTerminal: (VmConfig) -> Unit,
-    onImportKernel: (VmConfig) -> Unit,
     onPrepareRootfs: (VmConfig) -> Unit,
+    onInspectElf: (VmConfig) -> Unit,
+    onChangeUserspaceBackend: (String, UserspaceBackendType) -> Unit,
     onChangeBackend: (VmConfig, BackendType) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -117,8 +129,8 @@ fun VmManagerScreen(
     ) {
         item {
             SectionHeader(
-                title = "Virtual Machines",
-                subtitle = "${vms.size} configured · AVF / pKVM / crosvm lifecycle",
+                title = "Linux Environment Manager",
+                subtitle = "${vms.size} configured · PRoot userspace on shared Android kernel",
                 trailing = {
                     Button(
                         onClick = onCreateVmClick,
@@ -126,7 +138,7 @@ fun VmManagerScreen(
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("New VM")
+                        Text("New Env")
                     }
                 },
             )
@@ -136,8 +148,8 @@ fun VmManagerScreen(
             item {
                 EmptyStatePanel(
                     icon = Icons.Rounded.Dns,
-                    title = "No virtual machines yet",
-                    description = "Allocate a confined sparse disk image, choose an ARM64 distribution, and configure CPU, RAM, networking, and pKVM isolation.",
+                    title = "No Linux environments yet",
+                    description = "Create an isolated ARM64 Linux environment (Alpine minirootfs recommended first) using PRoot on the shared Android kernel — no root, AVF, or pKVM required.",
                     action = {
                         Button(
                             onClick = onCreateVmClick,
@@ -145,7 +157,7 @@ fun VmManagerScreen(
                         ) {
                             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Create Virtual Machine")
+                            Text("Create Environment")
                         }
                     },
                 )
@@ -154,8 +166,14 @@ fun VmManagerScreen(
             items(vms, key = { it.id }) { vm ->
                 val expanded = selectedVmId == vm.id
                 val vmLogs = logs.filter { it.vmId == vm.id }.take(5)
-                val diagnostics = remember(vm, capabilities) { evaluateDiagnostics(vm) }
-                val blockingDiagnostics = diagnostics.filter { it.isBlocker }
+                val activeProcess = runningProcesses.firstOrNull { it.envId == vm.id && it.isAlive }
+                val isRunning = activeProcess != null || vm.status == VmStatus.RUNNING
+                val selectedBackend = envBackends[vm.id] ?: UserspaceBackendType.PROOT
+                val libcLabel = if (vm.distroId.contains("alpine", ignoreCase = true)) LibcType.MUSL.label else LibcType.GLIBC.label
+                val initStrategy = if (vm.distroId.contains("alpine", ignoreCase = true)) InitStrategy.OPENRC else InitStrategy.DIRECT_SHELL
+                val elfReport = envElfReports[vm.id]
+                val prootReady = userspaceCompat?.prootExecutable == true
+                val rootfsReady = vm.rootfsPreparedPath != null
 
                 AlsCard(
                     onClick = { onSelectVm(if (expanded) null else vm.id) },
@@ -176,57 +194,45 @@ fun VmManagerScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${vm.distroName} · ${vm.backendType.shortLabel}",
+                                text = "${vm.distroName} · ${selectedBackend.shortLabel} · $libcLabel · ${initStrategy.label}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = cs.onSurfaceVariant,
                             )
                         }
-                        VmStatusPill(status = vm.status)
+                        if (activeProcess != null) {
+                            StatusCodePill(status = "ACTIVE")
+                        } else {
+                            VmStatusPill(status = vm.status)
+                        }
                     }
 
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "${vm.ramMb} MB RAM",
+                            text = if (activeProcess != null) "PID ${activeProcess.pid}" else "Shared Kernel",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = cs.primary,
+                        )
+                        Text("·", color = cs.onSurfaceVariant)
+                        Text(
+                            text = "Storage: ${vm.diskSizeGb} GB",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                             color = cs.onSurface,
                         )
                         Text("·", color = cs.onSurfaceVariant)
                         Text(
-                            text = "${vm.cpuCores} vCPUs",
+                            text = "AVF: Not required",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                            color = cs.onSurface,
-                        )
-                        Text("·", color = cs.onSurfaceVariant)
-                        Text(
-                            text = "${vm.diskSizeGb} GB ${vm.diskFormat.extension}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                            color = cs.onSurface,
+                            color = sem.success,
                         )
                     }
 
-                    // Explicit Kernel & Rootfs status pills
+                    // Explicit RootFS & Host Compatibility pills
                     Spacer(Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        val kernelColor = when (vm.kernelStatus) {
-                            KernelStatus.VERIFIED, KernelStatus.CONFIGURED -> sem.success
-                            KernelStatus.DOWNLOADING -> sem.info
-                            KernelStatus.INCOMPATIBLE, KernelStatus.NOT_INSTALLED -> sem.warning
-                        }
-                        val kernelBg = when (vm.kernelStatus) {
-                            KernelStatus.VERIFIED, KernelStatus.CONFIGURED -> sem.successContainer
-                            KernelStatus.DOWNLOADING -> sem.infoContainer
-                            KernelStatus.INCOMPATIBLE, KernelStatus.NOT_INSTALLED -> sem.warningContainer
-                        }
-                        StatusPill(
-                            text = "Kernel: ${vm.kernelStatus.label}",
-                            color = kernelColor,
-                            containerColor = kernelBg,
-                        )
-
                         val rootfsColor = when (vm.rootfsStatus) {
                             RootfsStatus.VERIFIED -> sem.success
                             RootfsStatus.PREPARING -> sem.info
@@ -240,21 +246,26 @@ fun VmManagerScreen(
                             RootfsStatus.ARCHIVE_ONLY, RootfsStatus.NOT_DOWNLOADED -> sem.warningContainer
                         }
                         StatusPill(
-                            text = "Rootfs: ${vm.rootfsStatus.label}",
+                            text = "RootFS: ${vm.rootfsStatus.label}",
                             color = rootfsColor,
                             containerColor = rootfsBg,
                         )
+                        StatusPill(
+                            text = if (prootReady) "PRoot: Ready" else "PRoot: Not bundled",
+                            color = if (prootReady) sem.success else sem.warning,
+                            containerColor = if (prootReady) sem.successContainer else sem.warningContainer,
+                        )
                     }
 
-                    if (vm.backendType == BackendType.QEMU_TCG) {
+                    if (!prootReady && selectedBackend == UserspaceBackendType.PROOT) {
                         Spacer(Modifier.height(8.dp))
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = sem.infoContainer,
-                            border = BorderStroke(1.dp, sem.info.copy(alpha = 0.4f)),
+                            color = sem.warningContainer,
+                            border = BorderStroke(1.dp, sem.warning.copy(alpha = 0.4f)),
                         ) {
                             Text(
-                                text = "QEMU TCG compatibility mode selected — software emulation only. Does NOT provide pKVM isolation or hardware acceleration.",
+                                text = "Host Compatibility: PRoot native binary is not bundled in this build yet. RootFS extraction and ELF inspection work now; bundle ARM64 libproot.so (docs/PROOT_INTEGRATION.md) to launch live shells.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = cs.onSurface,
                                 modifier = Modifier.padding(8.dp),
@@ -262,102 +273,99 @@ fun VmManagerScreen(
                         }
                     }
 
-                    if (diagnostics.isNotEmpty()) {
-                        Spacer(Modifier.height(10.dp))
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            diagnostics.take(if (expanded) diagnostics.size else 2).forEach { issue ->
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (issue.isBlocker) cs.errorContainer else sem.warningContainer,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        (if (issue.isBlocker) cs.error else sem.warning).copy(alpha = 0.35f),
-                                    ),
-                                ) {
-                                    Column(modifier = Modifier.fillMaxWidth().padding(10.dp)) {
-                                        Text(
-                                            text = "${issue.category.label} · ${issue.title}",
-                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                            color = if (issue.isBlocker) cs.onErrorContainer else cs.onSurface,
-                                        )
-                                        Text(
-                                            text = issue.detail,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (issue.isBlocker) cs.onErrorContainer else cs.onSurfaceVariant,
-                                        )
-                                        if (expanded) {
-                                            Spacer(Modifier.height(2.dp))
-                                            Text(
-                                                text = "Next step: ${issue.nextStep}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = cs.primary,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            if (!expanded && diagnostics.size > 2) {
-                                Text(
-                                    text = "+${diagnostics.size - 2} more diagnostic(s) — tap card to expand",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = cs.onSurfaceVariant,
-                                )
-                            }
+                    if (selectedBackend == UserspaceBackendType.NATIVE_DIRECT) {
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = sem.infoContainer,
+                            border = BorderStroke(1.dp, sem.info.copy(alpha = 0.4f)),
+                        ) {
+                            Text(
+                                text = "Native Direct Runtime (Phase 5 research target) — does not launch unimplemented stubs. Select PRoot for the primary userspace backend.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onSurface,
+                                modifier = Modifier.padding(8.dp),
+                            )
+                        }
+                    }
+
+                    elfReport?.let { elf ->
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = cs.surfaceContainerLowest,
+                            border = BorderStroke(1.dp, cs.outlineVariant),
+                        ) {
+                            Text(
+                                text = "ELF: ${elf.fileName} · ${elf.architecture} · ${elf.libcType.label} · ${elf.compatibilityTier.label}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = cs.primary,
+                                modifier = Modifier.padding(8.dp),
+                            )
                         }
                     }
 
                     Spacer(Modifier.height(12.dp))
-                    // Primary Lifecycle Controls (Start gated honestly when prerequisites missing)
+                    // Primary Environment Lifecycle Controls
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (vm.status == VmStatus.RUNNING || vm.status == VmStatus.BOOTING) {
+                        if (isRunning) {
                             Button(
-                                onClick = { onStopVm(vm, false) },
+                                onClick = { onStopEnvironment(vm, false) },
                                 modifier = Modifier.weight(1f).testTag("vm_stop_${vm.id}"),
                                 colors = ButtonDefaults.buttonColors(containerColor = sem.warning),
                             ) {
                                 Icon(Icons.Outlined.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Stop")
+                                Text("Stop Environment")
                             }
                             OutlinedButton(
-                                onClick = { onStopVm(vm, true) },
+                                onClick = { onStopEnvironment(vm, true) },
                                 modifier = Modifier.testTag("vm_force_stop_${vm.id}"),
                             ) {
-                                Text("Force")
+                                Text("Kill")
                             }
                         } else {
                             Button(
-                                onClick = { onStartVm(vm) },
-                                enabled = blockingDiagnostics.isEmpty(),
+                                onClick = { onStartEnvironment(vm) },
+                                enabled = rootfsReady && prootReady && selectedBackend == UserspaceBackendType.PROOT,
                                 modifier = Modifier.weight(1f).testTag("vm_start_${vm.id}"),
                             ) {
                                 Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text(if (blockingDiagnostics.isEmpty()) "Start" else "Blocked (${blockingDiagnostics.size})")
+                                Text(
+                                    when {
+                                        !rootfsReady -> "Prepare RootFS"
+                                        !prootReady -> "PRoot Missing"
+                                        selectedBackend != UserspaceBackendType.PROOT -> "Phase 5 Stub"
+                                        else -> "Start Environment"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                             IconButton(
                                 onClick = { onRestartVm(vm) },
-                                enabled = blockingDiagnostics.isEmpty(),
+                                enabled = rootfsReady && prootReady,
                                 modifier = Modifier.testTag("vm_restart_${vm.id}"),
                             ) {
-                                Icon(Icons.Outlined.Refresh, contentDescription = "Restart VM", modifier = Modifier.size(20.dp))
+                                Icon(Icons.Outlined.Refresh, contentDescription = "Restart environment", modifier = Modifier.size(20.dp))
                             }
                         }
                         IconButton(
                             onClick = { onOpenTerminal(vm) },
                             modifier = Modifier.testTag("vm_terminal_${vm.id}"),
                         ) {
-                            Icon(Icons.Outlined.Terminal, contentDescription = "Open terminal session", modifier = Modifier.size(20.dp))
+                            Icon(Icons.Outlined.Terminal, contentDescription = "Open shell session", modifier = Modifier.size(20.dp))
                         }
                         IconButton(
                             onClick = { deleteCandidate = vm },
                             modifier = Modifier.testTag("vm_delete_${vm.id}"),
                         ) {
-                            Icon(Icons.Outlined.Delete, contentDescription = "Delete VM", tint = cs.error, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Outlined.Delete, contentDescription = "Delete environment", tint = cs.error, modifier = Modifier.size(20.dp))
                         }
                     }
 
@@ -369,7 +377,7 @@ fun VmManagerScreen(
                             HorizontalDivider(color = cs.outlineVariant)
 
                             Text(
-                                text = "Virtualization Backend (Explicit — Zero Silent Fallback)",
+                                text = "Userspace Backend",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = cs.primary,
                             )
@@ -377,10 +385,10 @@ fun VmManagerScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                BackendType.entries.forEach { bt ->
+                                UserspaceBackendType.entries.forEach { bt ->
                                     FilterChip(
-                                        selected = vm.backendType == bt,
-                                        onClick = { onChangeBackend(vm, bt) },
+                                        selected = selectedBackend == bt,
+                                        onClick = { onChangeUserspaceBackend(vm.id, bt) },
                                         label = {
                                             Text(
                                                 bt.shortLabel,
@@ -389,43 +397,41 @@ fun VmManagerScreen(
                                                 style = MaterialTheme.typography.labelSmall,
                                             )
                                         },
-                                        modifier = Modifier.weight(1f).testTag("vm_backend_${bt.name.lowercase()}_${vm.id}"),
+                                        modifier = Modifier.weight(1f).testTag("env_backend_${bt.name.lowercase()}_${vm.id}"),
                                     )
                                 }
                             }
 
-                            // Kernel & Rootfs Preparation Controls
+                            // RootFS & ELF Controls
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
-                                    onClick = { onImportKernel(vm) },
-                                    modifier = Modifier.weight(1f).testTag("vm_import_kernel_${vm.id}"),
-                                ) {
-                                    Text("Import Kernel", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
                                 OutlinedButton(
                                     onClick = { onPrepareRootfs(vm) },
                                     enabled = !vm.rootfsPath.isNullOrBlank(),
                                     modifier = Modifier.weight(1f).testTag("vm_prepare_rootfs_${vm.id}"),
                                 ) {
-                                    Text("Prepare Rootfs", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("Prepare RootFS", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                OutlinedButton(
+                                    onClick = { onInspectElf(vm) },
+                                    modifier = Modifier.weight(1f).testTag("vm_inspect_elf_${vm.id}"),
+                                ) {
+                                    Text("Inspect ELF", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
 
-                            DetailLine("VM ID", vm.id)
-                            DetailLine("Virtual Disk", vm.diskPath)
-                            DetailLine("Kernel Image", vm.kernelPath ?: "Not configured")
-                            vm.kernelSha256?.let { DetailLine("Kernel SHA-256", it.take(24) + "...") }
-                            DetailLine("Rootfs Archive", vm.rootfsPath ?: "Not downloaded")
-                            vm.rootfsPreparedPath?.let { DetailLine("Prepared Rootfs Dir", "$it (not a bootable disk image)") }
-                            DetailLine("Networking", vm.networkMode.label)
-                            DetailLine("Display", "${vm.displayMode.label} (${vm.displayResolution})")
-                            DetailLine("Audio / Clipboard", "Audio=${if (vm.audioEnabled) "On" else "Off"} · Clipboard=${if (vm.clipboardEnabled) "On" else "Off"}")
-                            DetailLine("Protected pKVM", if (vm.protectedVmRequested && vm.backendType == BackendType.AVF) "Requested (requires platform auth)" else "Disabled / not claimed")
+                            DetailLine("Environment ID", vm.id)
+                            DetailLine("RootFS Archive", vm.rootfsPath ?: "Not downloaded")
+                            vm.rootfsPreparedPath?.let { DetailLine("Extracted RootFS Dir", it) }
+                            DetailLine("RootFS Storage File (Preserved)", "${vm.diskPath} (${vm.diskSizeGb} GB ${vm.diskFormat.extension})")
+                            DetailLine("Runtime Compatibility", "Shared Android Kernel (${userspaceCompat?.hostKernel?.osVersion ?: "probing"})")
+                            DetailLine("Host Compatibility", "No root · No AVF/pKVM required · PRoot -0 fake root only")
+                            DetailLine("Init Strategy", "${initStrategy.label} — ${initStrategy.notes}")
+                            DetailLine("Networking", "Android host TCP/UDP/DNS bridge (NET_ADMIN unsupported)")
 
-                            // Sanitized crosvm argv diagnostic preview
+                            // Sanitized PRoot argv diagnostic preview
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "crosvm Argv Preview (Read-Only Diagnostic — Does NOT Prove Launch)",
+                                text = "PRoot Argv Preview (Read-Only Diagnostic)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = cs.primary,
                             )
@@ -435,7 +441,7 @@ fun VmManagerScreen(
                                 border = BorderStroke(1.dp, sem.terminalBorder),
                             ) {
                                 Text(
-                                    text = SecurityUtils.buildCrosvmArgvPreview(vm).joinToString(" "),
+                                    text = buildProotArgvPreview(vm).joinToString(" "),
                                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                                     color = sem.terminalFg,
                                     modifier = Modifier.padding(10.dp),
@@ -447,7 +453,7 @@ fun VmManagerScreen(
                                     onClick = { resizeCandidate = vm },
                                     modifier = Modifier.weight(1f).testTag("vm_resize_${vm.id}"),
                                 ) {
-                                    Text("Resize Disk")
+                                    Text("Resize Storage")
                                 }
                                 OutlinedButton(
                                     onClick = { onExportConfig(vm) },
@@ -461,7 +467,7 @@ fun VmManagerScreen(
 
                             if (vmLogs.isNotEmpty()) {
                                 Text(
-                                    text = "Recent VM Logs",
+                                    text = "Recent Environment Logs",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = cs.onSurfaceVariant,
                                 )
@@ -591,7 +597,7 @@ fun CreateVmDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Create Virtual Machine") },
+        title = { Text("Create Linux Environment") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -600,7 +606,7 @@ fun CreateVmDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("VM Name") },
+                    label = { Text("Environment Name") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("create_vm_name_input"),
                 )
@@ -764,7 +770,7 @@ fun CreateVmDialog(
                 },
                 modifier = Modifier.testTag("create_vm_submit_btn"),
             ) {
-                Text("Create VM")
+                Text("Create Environment")
             }
         },
         dismissButton = {

@@ -158,7 +158,7 @@ fun TerminalScreen(
                         containerColor = if (activeSession.connected) sem.successContainer else sem.warningContainer,
                     )
                     Text(
-                        text = activeSession.transport,
+                        text = if (activeSession.connected) activeSession.statusBanner else activeSession.transport,
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                         color = cs.onSurface,
                         maxLines = 1,
@@ -166,7 +166,7 @@ fun TerminalScreen(
                 }
                 if (!activeSession.connected) {
                     TextButton(onClick = onOpenCompatibility) {
-                        Text("Why?", style = MaterialTheme.typography.labelSmall)
+                        Text("Compat", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -284,7 +284,7 @@ fun TerminalScreen(
                 onValueChange = { inputText = it },
                 placeholder = {
                     Text(
-                        text = if (activeSession.connected) "Send to guest shell..." else "Disconnected — no live guest shell",
+                        text = if (activeSession.connected) "Send command to PRoot shell..." else "Disconnected — no live PRoot shell",
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                     )
                 },

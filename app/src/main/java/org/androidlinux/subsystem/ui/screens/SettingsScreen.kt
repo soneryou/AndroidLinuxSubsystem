@@ -56,6 +56,10 @@ fun SettingsScreen(
     capabilities: DeviceCapabilities?,
     storageSummary: StorageSummary?,
     auditLogs: List<AuditLogEntry>,
+    notificationBridgeEnabled: Boolean,
+    clipboardBridgeEnabled: Boolean,
+    onToggleNotificationBridge: (Boolean) -> Unit,
+    onToggleClipboardBridge: (Boolean) -> Unit,
     onUpdateTheme: (ThemePreference) -> Unit,
     onUpdateDefaults: (ramMb: Int, cpuCores: Int, preferProtected: Boolean) -> Unit,
     onUpdateGuards: (thermalGuard: Boolean, batteryGuard: Boolean, devPoc: Boolean) -> Unit,
@@ -155,6 +159,27 @@ fun SettingsScreen(
             }
         }
 
+        // Android Host API Bridge Toggles
+        item {
+            AlsCard {
+                Text("Android Host API Bridges", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                ToggleRow(
+                    title = "Clipboard Bridge",
+                    subtitle = "Allow explicit plain-text clipboard read/write for Linux environments",
+                    checked = clipboardBridgeEnabled,
+                    onCheckedChange = onToggleClipboardBridge,
+                )
+                Spacer(Modifier.height(8.dp))
+                ToggleRow(
+                    title = "Notification Bridge (Opt-In)",
+                    subtitle = "Allow Linux environment events to emit Android notifications (requires POST_NOTIFICATIONS)",
+                    checked = notificationBridgeEnabled,
+                    onCheckedChange = onToggleNotificationBridge,
+                )
+            }
+        }
+
         // Thermal, Battery & Security Guards
         item {
             AlsCard {
@@ -162,7 +187,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 ToggleRow(
                     title = "Thermal Throttling Guard",
-                    subtitle = "Block VM boot at Severe/Critical thermal states (Current: ${capabilities?.thermalStatusLabel ?: "—"})",
+                    subtitle = "Warn/pause heavy sessions at Severe/Critical thermal states (Current: ${capabilities?.thermalStatusLabel ?: "—"})",
                     checked = preferences.thermalGuardEnabled,
                     onCheckedChange = { onUpdateGuards(it, preferences.batterySaverSuspendEnabled, preferences.developerPocMode) },
                 )
@@ -175,8 +200,8 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 ToggleRow(
-                    title = "Developer PoC Diagnostics",
-                    subtitle = "Expose crosvm argv preview & ADB PoC documentation notes (never escalates privileges)",
+                    title = "Developer Diagnostics",
+                    subtitle = "Expose PRoot argv preview & legacy AVF probes (never escalates privileges)",
                     checked = preferences.developerPocMode,
                     onCheckedChange = { onUpdateGuards(preferences.thermalGuardEnabled, preferences.batterySaverSuspendEnabled, it) },
                 )
@@ -246,9 +271,9 @@ fun SettingsScreen(
         // Open Source & License Info
         item {
             AlsCard {
-                Text("Android Linux Subsystem v0.2.0", style = MaterialTheme.typography.titleMedium)
+                Text("Android Linux Subsystem v0.3.0", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    text = "License: Apache License 2.0 (SPDX: Apache-2.0)\nNamespace: org.androidlinux.subsystem\nRepository: android-linux-subsystem",
+                    text = "Mode: Linux Userspace Mode — Shared Android Kernel\nLicense: Apache License 2.0 (SPDX: Apache-2.0)\nNamespace: org.androidlinux.subsystem\nRepository: android-linux-subsystem",
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                     color = cs.onSurfaceVariant,
                 )
@@ -300,7 +325,7 @@ fun SettingsScreen(
             text = {
                 Text(
                     text = "Original Android Linux Subsystem code is licensed under the Apache License, Version 2.0 (Apache-2.0).\n\n" +
-                        "External projects (AOSP, AVF, crosvm, Linux kernel, Mesa, virglrenderer, ANGLE, Alpine Linux, Ubuntu, Debian, Fedora, Arch Linux ARM, OkHttp, Coil, AndroidX) retain their respective upstream licenses. See LICENSE, NOTICE, and THIRD_PARTY_NOTICES.md in the repository root.",
+                        "Linux Userspace Mode runs ARM64 Linux distributions directly on the shared Android Linux kernel using PRoot — no root, AVF, or pKVM required. External projects (PRoot, Alpine Linux, Debian, Ubuntu, Arch Linux ARM, Fedora, Mesa, OkHttp, Coil, AndroidX) retain their respective upstream licenses. See LICENSE, NOTICE, and docs/PROOT_INTEGRATION.md.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             },

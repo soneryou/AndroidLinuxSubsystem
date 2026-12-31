@@ -96,13 +96,13 @@ fun DistroManagerScreen(
                 borderColor = sem.info.copy(alpha = 0.35f),
             ) {
                 Text(
-                    text = "Hardware Validation Notice",
+                    text = "Linux Userspace Mode — Shared Android Kernel",
                     style = MaterialTheme.typography.titleSmall,
                     color = sem.info,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Alpine Linux ARM64 is prioritized for Phase 0/1 proof-of-concept validation due to its small minirootfs. No image is claimed as hardware-tested until booted on a physical AVF/pKVM device.",
+                    text = "Alpine Linux ARM64 (musl minirootfs) is prioritized #1 for PRoot userspace environments — no root, AVF, or pKVM required. Debian, Ubuntu, Arch, and Fedora keep isolated glibc rootfs layouts. No image is claimed as tested on physical ITEL A666LN hardware yet.",
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.onSurface,
                 )
@@ -316,7 +316,7 @@ fun DistroManagerScreen(
                             ) {
                                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Create VM")
+                                Text("Create Env")
                             }
                             IconButton(
                                 onClick = {
@@ -347,7 +347,7 @@ fun DistroManagerScreen(
                                 onClick = { onCreateVmFromDistro(distro) },
                                 modifier = Modifier.testTag("distro_new_vm_${distro.id}"),
                             ) {
-                                Text("New VM")
+                                Text("New Env")
                             }
                         }
                     }
