@@ -59,12 +59,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.androidlinux.subsystem.core.model.BackendType
 import org.androidlinux.subsystem.core.model.DeviceCapabilities
+import org.androidlinux.subsystem.core.model.DiagnosticIssue
 import org.androidlinux.subsystem.core.model.DiskFormat
 import org.androidlinux.subsystem.core.model.DisplayMode
 import org.androidlinux.subsystem.core.model.DistroCatalogItem
 import org.androidlinux.subsystem.core.model.IsoRecord
+import org.androidlinux.subsystem.core.model.KernelStatus
 import org.androidlinux.subsystem.core.model.NetworkMode
+import org.androidlinux.subsystem.core.model.RootfsStatus
 import org.androidlinux.subsystem.core.model.VirtualizationMode
 import org.androidlinux.subsystem.core.model.VmConfig
 import org.androidlinux.subsystem.core.model.VmLogEntry
@@ -73,6 +77,7 @@ import org.androidlinux.subsystem.core.security.SecurityUtils
 import org.androidlinux.subsystem.ui.components.AlsCard
 import org.androidlinux.subsystem.ui.components.EmptyStatePanel
 import org.androidlinux.subsystem.ui.components.SectionHeader
+import org.androidlinux.subsystem.ui.components.StatusPill
 import org.androidlinux.subsystem.ui.components.VmStatusPill
 import org.androidlinux.subsystem.ui.theme.JetBrainsMonoFontFamily
 import org.androidlinux.subsystem.ui.theme.LocalAlsSemantics
@@ -86,6 +91,7 @@ fun VmManagerScreen(
     logs: List<VmLogEntry>,
     capabilities: DeviceCapabilities?,
     selectedVmId: String?,
+    evaluateDiagnostics: (VmConfig) -> List<DiagnosticIssue>,
     onSelectVm: (String?) -> Unit,
     onCreateVmClick: () -> Unit,
     onStartVm: (VmConfig) -> Unit,
@@ -95,6 +101,9 @@ fun VmManagerScreen(
     onDeleteVm: (VmConfig) -> Unit,
     onExportConfig: (VmConfig) -> Unit,
     onOpenTerminal: (VmConfig) -> Unit,
+    onImportKernel: (VmConfig) -> Unit,
+    onPrepareRootfs: (VmConfig) -> Unit,
+    onChangeBackend: (VmConfig, BackendType) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val sem = LocalAlsSemantics.current
@@ -145,6 +154,8 @@ fun VmManagerScreen(
             items(vms, key = { it.id }) { vm ->
                 val expanded = selectedVmId == vm.id
                 val vmLogs = logs.filter { it.vmId == vm.id }.take(5)
+                val diagnostics = remember(vm, capabilities) { evaluateDiagnostics(vm) }
+                val blockingDiagnostics = diagnostics.filter { it.isBlocker }
 
                 AlsCard(
                     onClick = { onSelectVm(if (expanded) null else vm.id) },
@@ -165,7 +176,7 @@ fun VmManagerScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${vm.distroName} · ${vm.virtualizationMode.displayName}",
+                                text = "${vm.distroName} · ${vm.backendType.shortLabel}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = cs.onSurfaceVariant,
                             )
@@ -194,24 +205,109 @@ fun VmManagerScreen(
                         )
                     }
 
-                    vm.lastError?.takeIf { it.isNotBlank() }?.let { err ->
-                        Spacer(Modifier.height(10.dp))
+                    // Explicit Kernel & Rootfs status pills
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val kernelColor = when (vm.kernelStatus) {
+                            KernelStatus.VERIFIED, KernelStatus.CONFIGURED -> sem.success
+                            KernelStatus.DOWNLOADING -> sem.info
+                            KernelStatus.INCOMPATIBLE, KernelStatus.NOT_INSTALLED -> sem.warning
+                        }
+                        val kernelBg = when (vm.kernelStatus) {
+                            KernelStatus.VERIFIED, KernelStatus.CONFIGURED -> sem.successContainer
+                            KernelStatus.DOWNLOADING -> sem.infoContainer
+                            KernelStatus.INCOMPATIBLE, KernelStatus.NOT_INSTALLED -> sem.warningContainer
+                        }
+                        StatusPill(
+                            text = "Kernel: ${vm.kernelStatus.label}",
+                            color = kernelColor,
+                            containerColor = kernelBg,
+                        )
+
+                        val rootfsColor = when (vm.rootfsStatus) {
+                            RootfsStatus.VERIFIED -> sem.success
+                            RootfsStatus.PREPARING -> sem.info
+                            RootfsStatus.INCOMPATIBLE -> cs.error
+                            RootfsStatus.ARCHIVE_ONLY, RootfsStatus.NOT_DOWNLOADED -> sem.warning
+                        }
+                        val rootfsBg = when (vm.rootfsStatus) {
+                            RootfsStatus.VERIFIED -> sem.successContainer
+                            RootfsStatus.PREPARING -> sem.infoContainer
+                            RootfsStatus.INCOMPATIBLE -> cs.errorContainer
+                            RootfsStatus.ARCHIVE_ONLY, RootfsStatus.NOT_DOWNLOADED -> sem.warningContainer
+                        }
+                        StatusPill(
+                            text = "Rootfs: ${vm.rootfsStatus.label}",
+                            color = rootfsColor,
+                            containerColor = rootfsBg,
+                        )
+                    }
+
+                    if (vm.backendType == BackendType.QEMU_TCG) {
+                        Spacer(Modifier.height(8.dp))
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = cs.errorContainer,
-                            border = BorderStroke(1.dp, cs.error.copy(alpha = 0.35f)),
+                            shape = RoundedCornerShape(8.dp),
+                            color = sem.infoContainer,
+                            border = BorderStroke(1.dp, sem.info.copy(alpha = 0.4f)),
                         ) {
                             Text(
-                                text = err,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.onErrorContainer,
-                                modifier = Modifier.padding(10.dp),
+                                text = "QEMU TCG compatibility mode selected — software emulation only. Does NOT provide pKVM isolation or hardware acceleration.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onSurface,
+                                modifier = Modifier.padding(8.dp),
                             )
                         }
                     }
 
+                    if (diagnostics.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            diagnostics.take(if (expanded) diagnostics.size else 2).forEach { issue ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (issue.isBlocker) cs.errorContainer else sem.warningContainer,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        (if (issue.isBlocker) cs.error else sem.warning).copy(alpha = 0.35f),
+                                    ),
+                                ) {
+                                    Column(modifier = Modifier.fillMaxWidth().padding(10.dp)) {
+                                        Text(
+                                            text = "${issue.category.label} · ${issue.title}",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (issue.isBlocker) cs.onErrorContainer else cs.onSurface,
+                                        )
+                                        Text(
+                                            text = issue.detail,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (issue.isBlocker) cs.onErrorContainer else cs.onSurfaceVariant,
+                                        )
+                                        if (expanded) {
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                text = "Next step: ${issue.nextStep}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = cs.primary,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (!expanded && diagnostics.size > 2) {
+                                Text(
+                                    text = "+${diagnostics.size - 2} more diagnostic(s) — tap card to expand",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+
                     Spacer(Modifier.height(12.dp))
-                    // Primary Lifecycle Controls
+                    // Primary Lifecycle Controls (Start gated honestly when prerequisites missing)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -236,14 +332,16 @@ fun VmManagerScreen(
                         } else {
                             Button(
                                 onClick = { onStartVm(vm) },
+                                enabled = blockingDiagnostics.isEmpty(),
                                 modifier = Modifier.weight(1f).testTag("vm_start_${vm.id}"),
                             ) {
                                 Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Start")
+                                Text(if (blockingDiagnostics.isEmpty()) "Start" else "Blocked (${blockingDiagnostics.size})")
                             }
                             IconButton(
                                 onClick = { onRestartVm(vm) },
+                                enabled = blockingDiagnostics.isEmpty(),
                                 modifier = Modifier.testTag("vm_restart_${vm.id}"),
                             ) {
                                 Icon(Icons.Outlined.Refresh, contentDescription = "Restart VM", modifier = Modifier.size(20.dp))
@@ -269,19 +367,65 @@ fun VmManagerScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             HorizontalDivider(color = cs.outlineVariant)
+
+                            Text(
+                                text = "Virtualization Backend (Explicit — Zero Silent Fallback)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.primary,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                BackendType.entries.forEach { bt ->
+                                    FilterChip(
+                                        selected = vm.backendType == bt,
+                                        onClick = { onChangeBackend(vm, bt) },
+                                        label = {
+                                            Text(
+                                                bt.shortLabel,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                style = MaterialTheme.typography.labelSmall,
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f).testTag("vm_backend_${bt.name.lowercase()}_${vm.id}"),
+                                    )
+                                }
+                            }
+
+                            // Kernel & Rootfs Preparation Controls
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { onImportKernel(vm) },
+                                    modifier = Modifier.weight(1f).testTag("vm_import_kernel_${vm.id}"),
+                                ) {
+                                    Text("Import Kernel", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                OutlinedButton(
+                                    onClick = { onPrepareRootfs(vm) },
+                                    enabled = !vm.rootfsPath.isNullOrBlank(),
+                                    modifier = Modifier.weight(1f).testTag("vm_prepare_rootfs_${vm.id}"),
+                                ) {
+                                    Text("Prepare Rootfs", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+
                             DetailLine("VM ID", vm.id)
                             DetailLine("Virtual Disk", vm.diskPath)
                             DetailLine("Kernel Image", vm.kernelPath ?: "Not configured")
-                            DetailLine("Rootfs", vm.rootfsPath ?: "Not downloaded")
+                            vm.kernelSha256?.let { DetailLine("Kernel SHA-256", it.take(24) + "...") }
+                            DetailLine("Rootfs Archive", vm.rootfsPath ?: "Not downloaded")
+                            vm.rootfsPreparedPath?.let { DetailLine("Prepared Rootfs Dir", "$it (not a bootable disk image)") }
                             DetailLine("Networking", vm.networkMode.label)
                             DetailLine("Display", "${vm.displayMode.label} (${vm.displayResolution})")
                             DetailLine("Audio / Clipboard", "Audio=${if (vm.audioEnabled) "On" else "Off"} · Clipboard=${if (vm.clipboardEnabled) "On" else "Off"}")
-                            DetailLine("Protected pKVM", if (vm.protectedVmRequested) "Requested (requires platform auth)" else "Disabled (compatibility mode)")
+                            DetailLine("Protected pKVM", if (vm.protectedVmRequested && vm.backendType == BackendType.AVF) "Requested (requires platform auth)" else "Disabled / not claimed")
 
                             // Sanitized crosvm argv diagnostic preview
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "crosvm Argv Preview (Read-Only Diagnostic)",
+                                text = "crosvm Argv Preview (Read-Only Diagnostic — Does NOT Prove Launch)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = cs.primary,
                             )

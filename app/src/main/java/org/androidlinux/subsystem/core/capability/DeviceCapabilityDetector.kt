@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.StatFs
 import androidx.core.content.ContextCompat
+import org.androidlinux.subsystem.core.model.AvfAvailabilityState
 import org.androidlinux.subsystem.core.model.CapabilityCheckItem
 import org.androidlinux.subsystem.core.model.CheckStatus
 import org.androidlinux.subsystem.core.model.CompatibilityLevel
@@ -26,10 +27,11 @@ import org.androidlinux.subsystem.core.model.DeviceCapabilities
 import java.io.File
 
 /**
- * Capability-driven runtime probe for AVF, pKVM, crosvm, graphics, audio,
- * memory, storage, battery, and thermal readiness.
+ * Capability-driven runtime probe for AVF, pKVM, crosvm, QEMU TCG compatibility binary,
+ * graphics, audio, memory, storage, battery, and thermal readiness.
  *
- * Never relies solely on device model names and never fabricates support.
+ * Never relies solely on device model names, never bypasses platform permissions,
+ * and never fabricates support.
  */
 class DeviceCapabilityDetector(private val context: Context) {
 
@@ -52,7 +54,6 @@ class DeviceCapabilityDetector(private val context: Context) {
         val availableStorageMb = statFs?.let { (it.availableBytes / BYTES_PER_MB).coerceAtLeast(0L) } ?: 0L
 
         val hasAvfFeature = pm.hasSystemFeature(FEATURE_SOFTWARE_VIRTUALIZATION_FRAMEWORK)
-        val avfProbe = probeAvfManager()
         val hasManageVmPerm = ContextCompat.checkSelfPermission(
             context,
             PERM_MANAGE_VIRTUAL_MACHINE,
@@ -61,6 +62,13 @@ class DeviceCapabilityDetector(private val context: Context) {
             context,
             PERM_USE_CUSTOM_VIRTUAL_MACHINE,
         ) == PackageManager.PERMISSION_GRANTED
+        val avfProbe = probeAvfManager()
+        val virtualizationServiceAvailable = probeVirtualizationService()
+
+        val avfState = classifyAvfState(
+            avfProbe = avfProbe,
+            hasManageVmPerm = hasManageVmPerm,
+        )
 
         val kvmFile = File("/dev/kvm")
         val devKvmExists = runCatching { kvmFile.exists() }.getOrDefault(false)
@@ -82,6 +90,21 @@ class DeviceCapabilityDetector(private val context: Context) {
         val virtmgrExists = runCatching {
             File("/apex/com.android.virt/bin/virtmgr").exists()
         }.getOrDefault(false)
+
+        val qemuCandidates = buildList {
+            context.applicationInfo?.nativeLibraryDir?.let {
+                add(File(it, "libqemu-system-aarch64.so"))
+            }
+            add(File(context.filesDir, "bin/qemu-system-aarch64"))
+            add(File("/system/bin/qemu-system-aarch64"))
+            add(File("/vendor/bin/qemu-system-aarch64"))
+        }
+        val qemuFile = qemuCandidates.firstOrNull {
+            runCatching { it.exists() && it.isFile }.getOrDefault(false)
+        }
+        val qemuExecutable = qemuFile?.let {
+            runCatching { it.canExecute() }.getOrDefault(false)
+        } ?: false
 
         val hypervisorVersion = readSystemProperty("ro.boot.hypervisor.version")
         val protectedVmProp = readSystemProperty("ro.boot.hypervisor.protected_vm.supported")
@@ -113,12 +136,16 @@ class DeviceCapabilityDetector(private val context: Context) {
             availableStorageMb = availableStorageMb,
             hasAvfFeature = hasAvfFeature,
             avfProbe = avfProbe,
+            avfState = avfState,
+            virtualizationServiceAvailable = virtualizationServiceAvailable,
             hasManageVmPerm = hasManageVmPerm,
             hasUseCustomVmPerm = hasUseCustomVmPerm,
             devKvmExists = devKvmExists,
             devKvmAccessible = devKvmAccessible,
             crosvmPath = crosvmFile?.absolutePath,
             crosvmExecutable = crosvmExecutable,
+            qemuPath = qemuFile?.absolutePath,
+            qemuExecutable = qemuExecutable,
             virtmgrExists = virtmgrExists,
             hypervisorVersion = hypervisorVersion,
             protectedVmProp = protectedVmProp,
@@ -129,9 +156,6 @@ class DeviceCapabilityDetector(private val context: Context) {
             audioSupported = audioSupported,
         )
 
-        val canUseAvfVm = avfProbe.classPresent &&
-            hasManageVmPerm &&
-            (avfProbe.protectedVmSupported || avfProbe.nonProtectedVmSupported)
         val canUseDirectCrosvm = isArm64 && devKvmAccessible && crosvmExecutable
 
         val overallLevel: CompatibilityLevel
@@ -139,31 +163,39 @@ class DeviceCapabilityDetector(private val context: Context) {
         when {
             !isArm64 -> {
                 overallLevel = CompatibilityLevel.UNSUPPORTED
-                summary = "Non-ARM64 device ABI (${abis.joinToString()}). Initial Android Linux Subsystem targets ARM64 / AArch64 only."
+                summary = "Non-ARM64 device ABI (${abis.joinToString()}). Native AVF/pKVM targets ARM64 / AArch64 only."
             }
-            canUseAvfVm && avfProbe.protectedVmSupported -> {
+            avfState == AvfAvailabilityState.PROTECTED_SUPPORTED -> {
                 overallLevel = CompatibilityLevel.FULLY_SUPPORTED
-                summary = "AVF, pKVM Protected VM capability, and MANAGE_VIRTUAL_MACHINE permission are active on this device."
+                summary = "AVF API available, MANAGE_VIRTUAL_MACHINE granted, and Protected VM (pKVM) capability is reported."
             }
-            canUseAvfVm && avfProbe.nonProtectedVmSupported -> {
+            avfState == AvfAvailabilityState.NON_PROTECTED_SUPPORTED -> {
                 overallLevel = CompatibilityLevel.PARTIALLY_SUPPORTED
-                summary = "AVF non-protected hardware VM is authorized. pKVM protected VM isolation is not reported as supported."
+                summary = "AVF non-protected VM is supported and authorized. Protected VM (pKVM) isolation is not reported."
+            }
+            avfState == AvfAvailabilityState.PROTECTED_UNSUPPORTED -> {
+                overallLevel = CompatibilityLevel.PARTIALLY_SUPPORTED
+                summary = "AVF manager is accessible, but neither protected nor non-protected VM capabilities are reported by firmware."
+            }
+            avfState == AvfAvailabilityState.API_AVAILABLE_PERMISSION_DENIED -> {
+                overallLevel = CompatibilityLevel.PARTIALLY_SUPPORTED
+                summary = "AVF API class is exposed, but this app lacks privileged MANAGE_VIRTUAL_MACHINE authorization (system/OEM requirement)."
             }
             canUseDirectCrosvm -> {
                 overallLevel = CompatibilityLevel.EXPERIMENTAL_SUPPORT
-                summary = "Direct crosvm + /dev/kvm access detected (development PoC path). Official AVF platform permission is absent."
+                summary = "Direct crosvm + /dev/kvm access detected (development PoC path). Official AVF API is unavailable or unauthorized."
             }
-            avfProbe.classPresent && (hasAvfFeature || avfProbe.protectedVmSupported || avfProbe.nonProtectedVmSupported || protectedVmProp == "1") -> {
-                overallLevel = CompatibilityLevel.PARTIALLY_SUPPORTED
-                summary = "Device reports virtualization framework support, but this app lacks MANAGE_VIRTUAL_MACHINE privileged authorization."
+            qemuExecutable -> {
+                overallLevel = CompatibilityLevel.EXPERIMENTAL_SUPPORT
+                summary = "AVF is unavailable. A user-supplied qemu-system-aarch64 binary was detected for QEMU TCG compatibility mode (no pKVM protection or HW acceleration)."
             }
             devKvmExists || virtmgrExists || crosvmFile != null -> {
-                overallLevel = CompatibilityLevel.EXPERIMENTAL_SUPPORT
-                summary = "Hypervisor artifacts exist on disk, but unprivileged access is denied by SELinux/Android sandbox policy."
+                overallLevel = CompatibilityLevel.UNSUPPORTED
+                summary = "AVF API is unavailable to this app. Hypervisor binaries exist on disk, but unprivileged access is denied by SELinux/Android policy."
             }
             else -> {
                 overallLevel = CompatibilityLevel.UNSUPPORTED
-                summary = "No accessible AVF, pKVM, or KVM virtualization backend was detected on this Android runtime."
+                summary = "AVF API unavailable and no accessible pKVM, /dev/kvm, crosvm, or QEMU TCG binary was detected on this runtime."
             }
         }
 
@@ -212,30 +244,48 @@ class DeviceCapabilityDetector(private val context: Context) {
             summary = summary,
             checkedAtMillis = System.currentTimeMillis(),
             checks = checks,
+            avfState = avfState,
+            virtualizationServiceAvailable = virtualizationServiceAvailable,
+            qemuBinaryPath = qemuFile?.absolutePath,
+            qemuExecutable = qemuExecutable,
         )
     }
 
     private data class AvfProbeResult(
         val classPresent: Boolean,
         val managerObtained: Boolean,
+        val permissionDenied: Boolean,
         val protectedVmSupported: Boolean,
         val nonProtectedVmSupported: Boolean,
         val rawError: String?,
     )
 
+    private fun classifyAvfState(
+        avfProbe: AvfProbeResult,
+        hasManageVmPerm: Boolean,
+    ): AvfAvailabilityState {
+        return when {
+            !avfProbe.classPresent -> AvfAvailabilityState.UNAVAILABLE
+            avfProbe.permissionDenied || !hasManageVmPerm -> AvfAvailabilityState.API_AVAILABLE_PERMISSION_DENIED
+            !avfProbe.managerObtained -> AvfAvailabilityState.UNAVAILABLE
+            avfProbe.protectedVmSupported -> AvfAvailabilityState.PROTECTED_SUPPORTED
+            avfProbe.nonProtectedVmSupported -> AvfAvailabilityState.NON_PROTECTED_SUPPORTED
+            else -> AvfAvailabilityState.PROTECTED_UNSUPPORTED
+        }
+    }
+
     private fun probeAvfManager(): AvfProbeResult {
         return try {
             val clazz = Class.forName("android.system.virtualmachine.VirtualMachineManager")
             val manager = context.getSystemService(clazz)
-            if (manager == null) {
-                return AvfProbeResult(
+                ?: return AvfProbeResult(
                     classPresent = true,
                     managerObtained = false,
+                    permissionDenied = false,
                     protectedVmSupported = false,
                     nonProtectedVmSupported = false,
-                    rawError = "System service returned null (feature disabled or restricted).",
+                    rawError = "VirtualMachineManager class exists, but system service returned null (feature disabled or VirtualizationService unavailable).",
                 )
-            }
             val capabilitiesMethod = clazz.getMethod("getCapabilities")
             val caps = capabilitiesMethod.invoke(manager) as? Int ?: 0
             val capProtected = clazz.getField("CAPABILITY_PROTECTED_VM").getInt(null)
@@ -243,17 +293,33 @@ class DeviceCapabilityDetector(private val context: Context) {
             AvfProbeResult(
                 classPresent = true,
                 managerObtained = true,
+                permissionDenied = false,
                 protectedVmSupported = (caps and capProtected) != 0,
                 nonProtectedVmSupported = (caps and capNonProtected) != 0,
                 rawError = null,
             )
         } catch (t: ClassNotFoundException) {
-            AvfProbeResult(false, false, false, false, "API not present on API ${Build.VERSION.SDK_INT}.")
+            AvfProbeResult(false, false, false, false, false, "VirtualMachineManager not exposed on API ${Build.VERSION.SDK_INT}.")
         } catch (t: SecurityException) {
-            AvfProbeResult(true, false, false, false, "SecurityException: ${t.message}")
+            AvfProbeResult(true, false, true, false, false, "SecurityException: ${t.message ?: "MANAGE_VIRTUAL_MACHINE denied"}")
         } catch (t: Throwable) {
-            AvfProbeResult(true, false, false, false, t.message ?: t::class.java.simpleName)
+            val cause = t.cause
+            val denied = cause is SecurityException || (t.message?.contains("permission", ignoreCase = true) == true)
+            AvfProbeResult(true, false, denied, false, false, cause?.message ?: t.message ?: t::class.java.simpleName)
         }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun probeVirtualizationService(): Boolean {
+        val binder = runCatching {
+            val smClass = Class.forName("android.os.ServiceManager")
+            val checkService = smClass.getMethod("checkService", String::class.java)
+            checkService.invoke(null, "android.system.virtualizationservice") != null
+        }.getOrDefault(false)
+        if (binder) return true
+        return runCatching {
+            File("/apex/com.android.virt/bin/virtmgr").exists()
+        }.getOrDefault(false)
     }
 
     private fun readCpuFeatures(): List<String> {
@@ -365,12 +431,16 @@ class DeviceCapabilityDetector(private val context: Context) {
         availableStorageMb: Long,
         hasAvfFeature: Boolean,
         avfProbe: AvfProbeResult,
+        avfState: AvfAvailabilityState,
+        virtualizationServiceAvailable: Boolean,
         hasManageVmPerm: Boolean,
         hasUseCustomVmPerm: Boolean,
         devKvmExists: Boolean,
         devKvmAccessible: Boolean,
         crosvmPath: String?,
         crosvmExecutable: Boolean,
+        qemuPath: String?,
+        qemuExecutable: Boolean,
         virtmgrExists: Boolean,
         hypervisorVersion: String?,
         protectedVmProp: String?,
@@ -408,37 +478,43 @@ class DeviceCapabilityDetector(private val context: Context) {
         CapabilityCheckItem(
             id = "avf_api",
             title = "Android Virtualization Framework",
-            status = when {
-                avfProbe.managerObtained && (avfProbe.protectedVmSupported || avfProbe.nonProtectedVmSupported) -> CheckStatus.PASS
-                avfProbe.classPresent || hasAvfFeature -> CheckStatus.WARN
-                else -> CheckStatus.FAIL
+            status = when (avfState) {
+                AvfAvailabilityState.PROTECTED_SUPPORTED,
+                AvfAvailabilityState.NON_PROTECTED_SUPPORTED -> CheckStatus.PASS
+                AvfAvailabilityState.API_AVAILABLE_PERMISSION_DENIED,
+                AvfAvailabilityState.PROTECTED_UNSUPPORTED -> CheckStatus.WARN
+                AvfAvailabilityState.UNAVAILABLE -> CheckStatus.FAIL
             },
-            observedValue = when {
-                avfProbe.managerObtained -> "Service active"
-                avfProbe.classPresent -> "API present, service restricted"
-                else -> "Unavailable"
+            observedValue = avfState.label,
+            detail = buildString {
+                append("class=${avfProbe.classPresent} · feature=$hasAvfFeature · ")
+                append("VirtualizationService=${if (virtualizationServiceAvailable) "available" else "unavailable"} · ")
+                append("protected=${avfProbe.protectedVmSupported} · non-protected=${avfProbe.nonProtectedVmSupported}")
+                avfProbe.rawError?.let { append(" ($it)") }
             },
-            detail = avfProbe.rawError
-                ?: "Feature flag=$hasAvfFeature · protected=${avfProbe.protectedVmSupported} · non-protected=${avfProbe.nonProtectedVmSupported}",
-            remediation = if (!avfProbe.managerObtained) {
-                "OEM firmware must expose com.android.virt APEX and android.software.virtualization_framework."
-            } else null,
+            remediation = when (avfState) {
+                AvfAvailabilityState.UNAVAILABLE -> "OEM firmware must expose com.android.virt APEX and VirtualMachineManager."
+                AvfAvailabilityState.API_AVAILABLE_PERMISSION_DENIED -> "Ordinary apps cannot grant MANAGE_VIRTUAL_MACHINE; system-app or OEM authorization is required."
+                AvfAvailabilityState.PROTECTED_UNSUPPORTED -> "Firmware does not advertise protected or non-protected VM capabilities."
+                else -> null
+            },
             isCritical = true,
         ),
         CapabilityCheckItem(
             id = "pkvm_support",
             title = "Protected KVM (pKVM)",
             status = when {
-                avfProbe.protectedVmSupported || protectedVmProp == "1" -> CheckStatus.PASS
-                nonProtectedVmProp == "1" || avfProbe.nonProtectedVmSupported -> CheckStatus.WARN
+                avfState == AvfAvailabilityState.PROTECTED_SUPPORTED || protectedVmProp == "1" -> CheckStatus.PASS
+                avfState == AvfAvailabilityState.NON_PROTECTED_SUPPORTED || nonProtectedVmProp == "1" -> CheckStatus.WARN
                 else -> CheckStatus.FAIL
             },
             observedValue = listOfNotNull(
+                avfState.label,
                 hypervisorVersion?.let { "hv=$it" },
                 protectedVmProp?.let { "pvm=$it" },
                 nonProtectedVmProp?.let { "vm=$it" },
-            ).joinToString(" · ").ifEmpty { "Not exposed to app sandbox" },
-            detail = "Protected VMs require pKVM firmware support and signed guest kernel boot artifacts.",
+            ).joinToString(" · "),
+            detail = "Protected VMs require pKVM firmware support, CAPABILITY_PROTECTED_VM, and signed guest kernel boot artifacts.",
             remediation = "Never claim pKVM isolation unless verified on device hardware and firmware.",
         ),
         CapabilityCheckItem(
@@ -447,7 +523,7 @@ class DeviceCapabilityDetector(private val context: Context) {
             status = if (hasManageVmPerm) CheckStatus.PASS else CheckStatus.FAIL,
             observedValue = "MANAGE=${if (hasManageVmPerm) "GRANTED" else "DENIED"} · CUSTOM=${if (hasUseCustomVmPerm) "GRANTED" else "DENIED"}",
             detail = "On production Android builds this permission is restricted to privileged/system or OEM-authorized apps.",
-            remediation = "Production requires official system/OEM integration. Development PoCs may use ADB-assisted testing where permitted.",
+            remediation = "Do not attempt to bypass privileged permission checks. Production requires official system/OEM integration.",
             isCritical = true,
         ),
         CapabilityCheckItem(
@@ -459,8 +535,16 @@ class DeviceCapabilityDetector(private val context: Context) {
                 else -> CheckStatus.FAIL
             },
             observedValue = "kvm=${if (devKvmAccessible) "rw" else if (devKvmExists) "exists/denied" else "absent"} · crosvm=${crosvmPath ?: "absent"}",
-            detail = "virtmgr present=$virtmgrExists. Unprivileged apps cannot directly invoke /dev/kvm unless granted by device policy.",
-            remediation = "Do not rely on extracting incompatible crosvm binaries from system images.",
+            detail = "virtmgr present=$virtmgrExists. A crosvm argv preview does NOT prove crosvm can launch a VM.",
+            remediation = "Unprivileged apps cannot directly invoke /dev/kvm unless granted by device policy.",
+        ),
+        CapabilityCheckItem(
+            id = "qemu_tcg",
+            title = "QEMU TCG Compatibility Backend",
+            status = if (qemuExecutable) CheckStatus.INFO else CheckStatus.WARN,
+            observedValue = if (qemuExecutable) "Executable: $qemuPath" else "Not installed",
+            detail = "Explicitly separate software emulation backend. Does NOT claim pKVM protection or hardware acceleration and never silently replaces AVF.",
+            remediation = if (!qemuExecutable) "Optional: place an Android-compatible qemu-system-aarch64 binary in app files/bin/qemu-system-aarch64." else null,
         ),
         CapabilityCheckItem(
             id = "memory_budget",
@@ -493,8 +577,8 @@ class DeviceCapabilityDetector(private val context: Context) {
                 else -> CheckStatus.INFO
             },
             observedValue = "GLES $glEsVersion · Vulkan ${vulkanVersion ?: "N/A"} · virglrenderer=${if (virglLoaded) "loaded" else "absent"}",
-            detail = "Target pipeline: virtio-gpu -> virglrenderer -> ANGLE -> SurfaceView. Not using VNC/SPICE as primary display.",
-            remediation = if (!virglLoaded) "Build and bundle libvirglrenderer.so for ARM64 in Phase 2 native integration." else null,
+            detail = "Target pipeline: virtio-gpu -> virglrenderer -> ANGLE -> SurfaceView. Not prioritized until direct kernel boot works.",
+            remediation = if (!virglLoaded) "Deferred until direct ARM64 kernel boot is verified." else null,
         ),
         CapabilityCheckItem(
             id = "audio_bridge",

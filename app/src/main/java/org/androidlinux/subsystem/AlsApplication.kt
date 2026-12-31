@@ -4,6 +4,8 @@
 package org.androidlinux.subsystem
 
 import android.app.Application
+import org.androidlinux.subsystem.core.artifacts.KernelArtifactManager
+import org.androidlinux.subsystem.core.artifacts.RootfsPreparationManager
 import org.androidlinux.subsystem.core.capability.DeviceCapabilityDetector
 import org.androidlinux.subsystem.core.data.AlsDatabase
 import org.androidlinux.subsystem.core.data.AlsRepository
@@ -17,8 +19,17 @@ class AppContainer(application: Application) {
     val capabilityDetector = DeviceCapabilityDetector(application)
     val diskManager = VirtualDiskManager(application)
     val downloadManager = ImageDownloadManager(diskManager.distrosRoot)
+    val kernelArtifactManager = KernelArtifactManager(application)
+    val rootfsPreparationManager = RootfsPreparationManager()
     val database = AlsDatabase.getInstance(application)
-    val repository = AlsRepository(application, database, diskManager, downloadManager)
+    val repository = AlsRepository(
+        context = application,
+        db = database,
+        diskManager = diskManager,
+        downloadManager = downloadManager,
+        kernelArtifactManager = kernelArtifactManager,
+        rootfsPreparationManager = rootfsPreparationManager,
+    )
     val runtimeCoordinator = VmRuntimeCoordinator()
 }
 

@@ -31,11 +31,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
+import org.androidlinux.subsystem.core.model.AvfAvailabilityState
 import org.androidlinux.subsystem.core.model.DeviceCapabilities
 import org.androidlinux.subsystem.ui.components.AlsCard
 import org.androidlinux.subsystem.ui.components.CheckStatusPill
 import org.androidlinux.subsystem.ui.components.CompatibilityPill
+import org.androidlinux.subsystem.ui.components.StatusPill
 import org.androidlinux.subsystem.ui.theme.JetBrainsMonoFontFamily
+import org.androidlinux.subsystem.ui.theme.LocalAlsSemantics
 
 @Composable
 fun CompatibilityScreen(
@@ -116,9 +119,47 @@ fun CompatibilityScreen(
                         CompatibilityPill(level = capabilities.overallLevel)
                     }
                     Spacer(Modifier.height(10.dp))
+                    val sem = LocalAlsSemantics.current
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val avfColor = when (capabilities.avfState) {
+                            AvfAvailabilityState.PROTECTED_SUPPORTED,
+                            AvfAvailabilityState.NON_PROTECTED_SUPPORTED -> sem.success
+                            AvfAvailabilityState.API_AVAILABLE_PERMISSION_DENIED,
+                            AvfAvailabilityState.PROTECTED_UNSUPPORTED -> sem.warning
+                            AvfAvailabilityState.UNAVAILABLE -> cs.error
+                        }
+                        val avfBg = when (capabilities.avfState) {
+                            AvfAvailabilityState.PROTECTED_SUPPORTED,
+                            AvfAvailabilityState.NON_PROTECTED_SUPPORTED -> sem.successContainer
+                            AvfAvailabilityState.API_AVAILABLE_PERMISSION_DENIED,
+                            AvfAvailabilityState.PROTECTED_UNSUPPORTED -> sem.warningContainer
+                            AvfAvailabilityState.UNAVAILABLE -> cs.errorContainer
+                        }
+                        StatusPill(
+                            text = capabilities.avfState.label,
+                            color = avfColor,
+                            containerColor = avfBg,
+                        )
+                        StatusPill(
+                            text = if (capabilities.qemuExecutable) "QEMU TCG ready" else "QEMU TCG absent",
+                            color = if (capabilities.qemuExecutable) sem.info else cs.onSurfaceVariant,
+                            containerColor = if (capabilities.qemuExecutable) sem.infoContainer else cs.surfaceContainerHigh,
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
                     Text(capabilities.summary, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "VirtualizationService: ${if (capabilities.virtualizationServiceAvailable) "available" else "unavailable"} · MANAGE_VIRTUAL_MACHINE: ${if (capabilities.hasManageVmPermission) "granted" else "denied"}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = cs.onSurfaceVariant,
+                    )
                     if (capabilities.cpuFeatures.isNotEmpty()) {
-                        Spacer(Modifier.height(8.dp))
+                        Spacer(Modifier.height(6.dp))
                         Text(
                             text = "CPU Flags: ${capabilities.cpuFeatures.joinToString(" ")}",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),

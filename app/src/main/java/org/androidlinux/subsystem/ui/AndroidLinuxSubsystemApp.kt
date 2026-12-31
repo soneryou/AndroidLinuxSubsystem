@@ -107,6 +107,7 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
     var showCreateVmDialog by remember { mutableStateOf(false) }
     var createVmInitialDistroId by remember { mutableStateOf<String?>(null) }
     var exportTargetVm by remember { mutableStateOf<VmConfig?>(null) }
+    var kernelTargetVm by remember { mutableStateOf<VmConfig?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -135,6 +136,16 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
             viewModel.exportVmConfig(vm, uri)
         }
         exportTargetVm = null
+    }
+
+    val kernelPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val vm = kernelTargetVm
+        if (uri != null && vm != null) {
+            viewModel.importKernel(vm, uri)
+        }
+        kernelTargetVm = null
     }
 
     AndroidLinuxSubsystemTheme(darkTheme = isDark) {
@@ -253,6 +264,7 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
                                 logs = recentLogs,
                                 capabilities = capabilities,
                                 selectedVmId = selectedVmId,
+                                evaluateDiagnostics = { vm -> viewModel.evaluateDiagnostics(vm, capabilities) },
                                 onSelectVm = { viewModel.selectVmDetail(it) },
                                 onCreateVmClick = {
                                     createVmInitialDistroId = "alpine-arm64"
@@ -271,6 +283,12 @@ fun AndroidLinuxSubsystemApp(viewModel: AlsViewModel) {
                                     viewModel.createTerminalSession(vm)
                                     viewModel.navigateTo(AppDestination.Terminal)
                                 },
+                                onImportKernel = { vm ->
+                                    kernelTargetVm = vm
+                                    kernelPickerLauncher.launch(arrayOf("*/*"))
+                                },
+                                onPrepareRootfs = { vm -> viewModel.prepareRootfs(vm) },
+                                onChangeBackend = { vm, backend -> viewModel.changeVmBackend(vm, backend) },
                             )
 
                             AppDestination.Terminal -> TerminalScreen(

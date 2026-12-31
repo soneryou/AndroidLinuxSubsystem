@@ -19,6 +19,106 @@ enum class VmStatus(val label: String) {
     UNSUPPORTED("Unsupported"),
 }
 
+enum class AvfAvailabilityState(val label: String) {
+    UNAVAILABLE("AVF API unavailable"),
+    API_AVAILABLE_PERMISSION_DENIED("Permission denied"),
+    NON_PROTECTED_SUPPORTED("Non-protected VM supported"),
+    PROTECTED_SUPPORTED("Protected VM supported"),
+    PROTECTED_UNSUPPORTED("Protected VM unsupported"),
+}
+
+enum class BackendType(
+    val backendId: String,
+    val displayName: String,
+    val shortLabel: String,
+    val description: String,
+) {
+    AVF(
+        backendId = "avf-pkvm",
+        displayName = "Android Virtualization Framework (AVF)",
+        shortLabel = "AVF / pKVM",
+        description = "Official AVF/pKVM backend. Requires VirtualMachineManager, MANAGE_VIRTUAL_MACHINE, and OEM/platform authorization.",
+    ),
+    QEMU_TCG(
+        backendId = "qemu-tcg",
+        displayName = "QEMU TCG Compatibility (Software)",
+        shortLabel = "QEMU TCG",
+        description = "Explicitly separate software emulation backend. Does NOT claim pKVM protection or hardware acceleration. Requires a compatible qemu-system-aarch64 binary.",
+    ),
+    CROSVM_POC(
+        backendId = "crosvm-poc",
+        displayName = "crosvm Direct PoC (Dev Only)",
+        shortLabel = "crosvm PoC",
+        description = "Diagnostic/developer backend for environments with direct /dev/kvm and executable crosvm access. Command preview does not prove launch.",
+    ),
+}
+
+enum class KernelStatus(val label: String) {
+    NOT_INSTALLED("Not installed"),
+    DOWNLOADING("Downloading"),
+    VERIFIED("Verified"),
+    CONFIGURED("Configured"),
+    INCOMPATIBLE("Incompatible"),
+}
+
+enum class RootfsStatus(val label: String) {
+    NOT_DOWNLOADED("Not downloaded"),
+    ARCHIVE_ONLY("Archive only"),
+    PREPARING("Preparing"),
+    VERIFIED("Verified"),
+    INCOMPATIBLE("Incompatible"),
+}
+
+enum class DiagnosticCategory(val label: String) {
+    PLATFORM_UNSUPPORTED("Platform unsupported"),
+    PERMISSION_MISSING("Permission missing"),
+    VM_CAPABILITY_UNAVAILABLE("VM capability unavailable"),
+    KERNEL_MISSING("Kernel missing"),
+    ROOTFS_MISSING("Rootfs missing"),
+    BOOT_CONFIG_INVALID("Boot configuration invalid"),
+    VM_LAUNCH_FAILED("VM launch failed"),
+    GUEST_COMM_UNAVAILABLE("Guest communication unavailable"),
+}
+
+@Immutable
+data class DiagnosticIssue(
+    val category: DiagnosticCategory,
+    val title: String,
+    val detail: String,
+    val nextStep: String,
+    val isBlocker: Boolean = true,
+)
+
+@Immutable
+data class KernelMetadata(
+    val isArm64LinuxImage: Boolean,
+    val isGzipCompressed: Boolean,
+    val fileSizeBytes: Long,
+    val sha256: String?,
+    val magicHex: String,
+    val textOffset: Long,
+    val imageSizeField: Long,
+    val flags: Long,
+    val status: KernelStatus,
+    val note: String,
+)
+
+@Immutable
+data class RootfsReport(
+    val extractedFileCount: Int,
+    val symlinkCount: Int,
+    val skippedSpecialCount: Int,
+    val hasBusyboxOrSh: Boolean,
+    val hasInit: Boolean,
+    val hasEtcOsRelease: Boolean,
+    val osReleasePretty: String?,
+    val elfArch: String,
+    val isArm64: Boolean,
+    val status: RootfsStatus,
+    val note: String,
+    val preparedDirPath: String?,
+)
+
 enum class VirtualizationMode(
     val displayName: String,
     val shortLabel: String,
@@ -35,9 +135,9 @@ enum class VirtualizationMode(
         description = "Hardware-accelerated KVM/AVF compatibility mode without pKVM memory protection.",
     ),
     SOFTWARE_EXPERIMENTAL(
-        displayName = "Software Emulation (Unavailable)",
+        displayName = "QEMU TCG Compatibility (Software)",
         shortLabel = "TCG",
-        description = "Not enabled. Android Linux Subsystem never silently falls back to proot, chroot, or software emulation.",
+        description = "Explicit software emulation mode via QEMU TCG when a user-supplied binary is present. Never claims pKVM protection or hardware acceleration.",
     ),
 }
 
@@ -112,6 +212,10 @@ data class DeviceCapabilities(
     val summary: String,
     val checkedAtMillis: Long,
     val checks: List<CapabilityCheckItem>,
+    val avfState: AvfAvailabilityState = AvfAvailabilityState.UNAVAILABLE,
+    val virtualizationServiceAvailable: Boolean = false,
+    val qemuBinaryPath: String? = null,
+    val qemuExecutable: Boolean = false,
 )
 
 enum class DistroInstallState(val label: String) {
@@ -223,6 +327,15 @@ data class VmConfig(
     val updatedAtMillis: Long,
     val lastError: String? = null,
     val lastStatusDetail: String? = null,
+    val backendType: BackendType = when (virtualizationMode) {
+        VirtualizationMode.SOFTWARE_EXPERIMENTAL -> BackendType.QEMU_TCG
+        else -> BackendType.AVF
+    },
+    val kernelStatus: KernelStatus = if (kernelPath.isNullOrBlank()) KernelStatus.NOT_INSTALLED else KernelStatus.CONFIGURED,
+    val kernelSha256: String? = null,
+    val rootfsStatus: RootfsStatus = if (rootfsPath.isNullOrBlank()) RootfsStatus.NOT_DOWNLOADED else RootfsStatus.ARCHIVE_ONLY,
+    val rootfsPreparedPath: String? = null,
+    val lastDiagnosticCategory: DiagnosticCategory? = null,
 )
 
 @Immutable

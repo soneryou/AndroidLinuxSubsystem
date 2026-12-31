@@ -13,6 +13,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "virtual_machines")
@@ -43,6 +45,12 @@ data class VmEntity(
     val updatedAtMillis: Long,
     val lastError: String?,
     val lastStatusDetail: String?,
+    val backendType: String = "AVF",
+    val kernelStatus: String = "NOT_INSTALLED",
+    val kernelSha256: String? = null,
+    val rootfsStatus: String = "NOT_DOWNLOADED",
+    val rootfsPreparedPath: String? = null,
+    val lastDiagnosticCategory: String? = null,
 )
 
 @Entity(tableName = "iso_images")
@@ -111,8 +119,41 @@ interface VmDao {
     @Query("DELETE FROM virtual_machines WHERE id = :id")
     suspend fun deleteById(id: String)
 
-    @Query("UPDATE virtual_machines SET status = :status, lastError = :lastError, lastStatusDetail = :detail, updatedAtMillis = :updatedAt WHERE id = :id")
-    suspend fun updateStatus(id: String, status: String, lastError: String?, detail: String?, updatedAt: Long)
+    @Query("UPDATE virtual_machines SET status = :status, lastError = :lastError, lastStatusDetail = :detail, lastDiagnosticCategory = :diagCategory, updatedAtMillis = :updatedAt WHERE id = :id")
+    suspend fun updateStatus(
+        id: String,
+        status: String,
+        lastError: String?,
+        detail: String?,
+        diagCategory: String?,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE virtual_machines SET backendType = :backendType, virtualizationMode = :virtualizationMode, protectedVmRequested = :protectedVm, updatedAtMillis = :updatedAt WHERE id = :id")
+    suspend fun updateBackend(
+        id: String,
+        backendType: String,
+        virtualizationMode: String,
+        protectedVm: Boolean,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE virtual_machines SET kernelPath = :kernelPath, kernelStatus = :kernelStatus, kernelSha256 = :kernelSha256, updatedAtMillis = :updatedAt WHERE id = :id")
+    suspend fun updateKernel(
+        id: String,
+        kernelPath: String?,
+        kernelStatus: String,
+        kernelSha256: String?,
+        updatedAt: Long,
+    )
+
+    @Query("UPDATE virtual_machines SET rootfsStatus = :rootfsStatus, rootfsPreparedPath = :preparedPath, updatedAtMillis = :updatedAt WHERE id = :id")
+    suspend fun updateRootfsStatus(
+        id: String,
+        rootfsStatus: String,
+        preparedPath: String?,
+        updatedAt: Long,
+    )
 
     @Query("UPDATE virtual_machines SET diskSizeGb = :newSizeGb, updatedAtMillis = :updatedAt WHERE id = :id")
     suspend fun updateDiskSize(id: String, newSizeGb: Int, updatedAt: Long)
@@ -180,7 +221,7 @@ interface AuditLogDao {
         VmLogEntity::class,
         AuditLogEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class AlsDatabase : RoomDatabase() {
@@ -191,6 +232,25 @@ abstract class AlsDatabase : RoomDatabase() {
     abstract fun auditLogDao(): AuditLogDao
 
     companion object {
+        /**
+         * Non-destructive migration from v1 to v2.
+         * Preserves all existing VM rows, disk.img paths, alpine-arm64.tar.gz paths,
+         * RAM, CPU, display, and virtio-net NAT configurations.
+         */
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE virtual_machines ADD COLUMN backendType TEXT NOT NULL DEFAULT 'AVF'")
+                db.execSQL("ALTER TABLE virtual_machines ADD COLUMN kernelStatus TEXT NOT NULL DEFAULT 'NOT_INSTALLED'")
+                db.execSQL("ALTER TABLE virtual_machines ADD COLUMN kernelSha256 TEXT")
+                db.execSQL("ALTER TABLE virtual_machines ADD COLUMN rootfsStatus TEXT NOT NULL DEFAULT 'NOT_DOWNLOADED'")
+                db.execSQL("ALTER TABLE virtual_machines ADD COLUMN rootfsPreparedPath TEXT")
+                db.execSQL("ALTER TABLE virtual_machines ADD COLUMN lastDiagnosticCategory TEXT")
+                db.execSQL("UPDATE virtual_machines SET backendType = 'QEMU_TCG' WHERE virtualizationMode = 'SOFTWARE_EXPERIMENTAL'")
+                db.execSQL("UPDATE virtual_machines SET kernelStatus = 'CONFIGURED' WHERE kernelPath IS NOT NULL AND kernelPath != ''")
+                db.execSQL("UPDATE virtual_machines SET rootfsStatus = 'ARCHIVE_ONLY' WHERE rootfsPath IS NOT NULL AND rootfsPath != ''")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AlsDatabase? = null
 
@@ -200,7 +260,10 @@ abstract class AlsDatabase : RoomDatabase() {
                     context.applicationContext,
                     AlsDatabase::class.java,
                     "android_linux_subsystem.db",
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

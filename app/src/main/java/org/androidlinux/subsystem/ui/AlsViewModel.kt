@@ -24,7 +24,9 @@ import org.androidlinux.subsystem.core.data.ThemePreference
 import org.androidlinux.subsystem.core.data.UserPreferences
 import org.androidlinux.subsystem.core.distro.DistroCatalog
 import org.androidlinux.subsystem.core.model.AuditLogEntry
+import org.androidlinux.subsystem.core.model.BackendType
 import org.androidlinux.subsystem.core.model.DeviceCapabilities
+import org.androidlinux.subsystem.core.model.DiagnosticIssue
 import org.androidlinux.subsystem.core.model.DiskFormat
 import org.androidlinux.subsystem.core.model.DisplayMode
 import org.androidlinux.subsystem.core.model.DistroCatalogItem
@@ -255,33 +257,75 @@ class AlsViewModel(
         }
     }
 
+    fun evaluateDiagnostics(vm: VmConfig, caps: DeviceCapabilities?): List<DiagnosticIssue> {
+        val resolvedCaps = caps ?: return emptyList()
+        return container.runtimeCoordinator.evaluateDiagnostics(vm, resolvedCaps)
+    }
+
+    fun changeVmBackend(vm: VmConfig, backendType: BackendType) {
+        viewModelScope.launch {
+            repo.updateVmBackend(vm, backendType)
+            showMessage("Backend set to ${backendType.shortLabel}. No automatic fallback occurs.")
+        }
+    }
+
+    fun importKernel(vm: VmConfig, uri: Uri) {
+        viewModelScope.launch {
+            showMessage("Validating ARM64 Linux kernel Image header...")
+            repo.importKernelForVm(vm, uri).fold(
+                onSuccess = { meta ->
+                    showMessage("Kernel: ${meta.status.label} — ${meta.magicHex}")
+                },
+                onFailure = {
+                    showMessage(it.message ?: "Kernel import failed.")
+                },
+            )
+        }
+    }
+
+    fun prepareRootfs(vm: VmConfig) {
+        viewModelScope.launch {
+            showMessage("Extracting and verifying rootfs archive safely...")
+            repo.prepareRootfsForVm(vm).fold(
+                onSuccess = { report ->
+                    showMessage("Rootfs ${report.status.label}: ${report.extractedFileCount} files (${report.elfArch}).")
+                },
+                onFailure = {
+                    showMessage(it.message ?: "Rootfs preparation failed.")
+                },
+            )
+        }
+    }
+
     fun startVm(vm: VmConfig) {
         viewModelScope.launch {
             val caps = withContext(Dispatchers.IO) { container.capabilityDetector.inspect() }
             _capabilities.value = caps
-            repo.updateVmStatus(vm.id, VmStatus.BOOTING, detail = "Running real hardware/permission pre-flight checks...")
-            repo.log(vm.id, "INFO", "vm-runtime", "Starting preflight for '${vm.name}' using ${vm.virtualizationMode.displayName}.")
+            repo.updateVmStatus(vm.id, VmStatus.BOOTING, detail = "Running real hardware/permission pre-flight checks for ${vm.backendType.shortLabel}...")
+            repo.log(vm.id, "INFO", "vm-runtime", "Starting preflight for '${vm.name}' using backend ${vm.backendType.backendId}.")
 
             val outcome = withContext(Dispatchers.IO) {
                 container.runtimeCoordinator.bootVm(vm, caps)
             }
             when (outcome) {
                 is VmBootOutcome.Started -> {
-                    repo.updateVmStatus(vm.id, VmStatus.RUNNING, error = null, detail = outcome.detail)
+                    repo.updateVmStatus(vm.id, VmStatus.RUNNING, error = null, detail = outcome.detail, diagnosticCategory = null)
                     repo.log(vm.id, "INFO", outcome.backend, outcome.detail)
                     repo.audit(outcome.backend, "BOOT_VM", true, "VM ${vm.id} started.")
                 }
                 is VmBootOutcome.Rejected -> {
+                    val primaryCategory = outcome.diagnostics.firstOrNull()?.category
                     repo.updateVmStatus(
                         vmId = vm.id,
                         status = outcome.status,
                         error = outcome.reason,
                         detail = "Blocked by ${outcome.backend} preflight",
+                        diagnosticCategory = primaryCategory,
                     )
                     repo.log(vm.id, "WARN", outcome.backend, outcome.reason.replace("\n", " | "))
                     repo.audit(outcome.backend, "BOOT_VM", false, "Rejected (${outcome.status.label}): ${outcome.reason.lineSequence().firstOrNull().orEmpty()}")
                     appendTerminalDiagnostic(vm, outcome.status, outcome.backend, outcome.reason)
-                    showMessage("${vm.name}: ${outcome.status.label} — check logs or compatibility report.")
+                    showMessage("${vm.name}: ${outcome.status.label} — check structured diagnostics.")
                 }
             }
         }

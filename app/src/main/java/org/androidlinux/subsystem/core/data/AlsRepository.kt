@@ -15,16 +15,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import org.androidlinux.subsystem.core.artifacts.KernelArtifactManager
+import org.androidlinux.subsystem.core.artifacts.RootfsPreparationManager
 import org.androidlinux.subsystem.core.distro.DistroCatalog
 import org.androidlinux.subsystem.core.model.AuditLogEntry
+import org.androidlinux.subsystem.core.model.BackendType
 import org.androidlinux.subsystem.core.model.ChecksumStatus
+import org.androidlinux.subsystem.core.model.DiagnosticCategory
 import org.androidlinux.subsystem.core.model.DiskFormat
 import org.androidlinux.subsystem.core.model.DisplayMode
 import org.androidlinux.subsystem.core.model.DistroCatalogItem
 import org.androidlinux.subsystem.core.model.DistroDownloadProgress
 import org.androidlinux.subsystem.core.model.DistroInstallState
 import org.androidlinux.subsystem.core.model.IsoRecord
+import org.androidlinux.subsystem.core.model.KernelMetadata
+import org.androidlinux.subsystem.core.model.KernelStatus
 import org.androidlinux.subsystem.core.model.NetworkMode
+import org.androidlinux.subsystem.core.model.RootfsReport
+import org.androidlinux.subsystem.core.model.RootfsStatus
 import org.androidlinux.subsystem.core.model.VirtualizationMode
 import org.androidlinux.subsystem.core.model.VmConfig
 import org.androidlinux.subsystem.core.model.VmLogEntry
@@ -60,6 +68,8 @@ class AlsRepository(
     private val db: AlsDatabase,
     val diskManager: VirtualDiskManager,
     val downloadManager: ImageDownloadManager,
+    val kernelArtifactManager: KernelArtifactManager = KernelArtifactManager(context),
+    val rootfsPreparationManager: RootfsPreparationManager = RootfsPreparationManager(),
 ) {
     private object Keys {
         val THEME = stringPreferencesKey("theme_pref")
@@ -170,6 +180,15 @@ class AlsRepository(
         }
         val diskFile = diskResult.getOrThrow()
         val now = System.currentTimeMillis()
+        val trimmedKernel = kernelPath?.trim()?.takeIf { it.isNotBlank() }
+        val kernelMeta = trimmedKernel?.let { File(it) }?.takeIf { it.exists() }?.let {
+            kernelArtifactManager.inspectKernelFile(it)
+        }
+        val rootfsFile = downloadManager.getFinalFile(distro).takeIf { it.exists() }
+        val backendType = when (mode) {
+            VirtualizationMode.SOFTWARE_EXPERIMENTAL -> BackendType.QEMU_TCG
+            else -> BackendType.AVF
+        }
         val config = VmConfig(
             id = id,
             name = name.trim(),
@@ -182,9 +201,9 @@ class AlsRepository(
             diskSizeGb = diskSizeGb,
             diskPath = diskFile.absolutePath,
             diskFormat = diskFormat,
-            kernelPath = kernelPath?.trim()?.takeIf { it.isNotBlank() },
+            kernelPath = trimmedKernel,
             initrdPath = initrdPath?.trim()?.takeIf { it.isNotBlank() },
-            rootfsPath = downloadManager.getFinalFile(distro).takeIf { it.exists() }?.absolutePath,
+            rootfsPath = rootfsFile?.absolutePath,
             isoId = isoId,
             networkMode = networkMode,
             displayMode = displayMode,
@@ -197,15 +216,122 @@ class AlsRepository(
             updatedAtMillis = now,
             lastError = null,
             lastStatusDetail = "Virtual disk allocated (${diskSizeGb} GB ${diskFormat.extension}). Kernel not yet booted.",
+            backendType = backendType,
+            kernelStatus = when {
+                trimmedKernel == null -> KernelStatus.NOT_INSTALLED
+                kernelMeta != null -> kernelMeta.status
+                else -> KernelStatus.CONFIGURED
+            },
+            kernelSha256 = kernelMeta?.sha256,
+            rootfsStatus = if (rootfsFile != null) RootfsStatus.ARCHIVE_ONLY else RootfsStatus.NOT_DOWNLOADED,
+            rootfsPreparedPath = null,
+            lastDiagnosticCategory = null,
         )
         db.vmDao().upsert(config.toEntity())
-        log(id, "INFO", "vm-manager", "Created VM '${config.name}' (${distro.name}, ${ramMb} MB RAM, ${cpuCores} vCPU, ${diskSizeGb} GB ${diskFormat.extension}).")
+        log(id, "INFO", "vm-manager", "Created VM '${config.name}' (${distro.name}, ${ramMb} MB RAM, ${cpuCores} vCPU, ${diskSizeGb} GB ${diskFormat.extension}, backend=${backendType.backendId}).")
         audit("vm-storage", "CREATE_VM", true, "Allocated ${diskFile.name} inside app-confined storage.")
         Result.success(config)
     }
 
-    suspend fun updateVmStatus(vmId: String, status: VmStatus, error: String? = null, detail: String? = null) {
-        db.vmDao().updateStatus(vmId, status.name, error, detail, System.currentTimeMillis())
+    suspend fun updateVmStatus(
+        vmId: String,
+        status: VmStatus,
+        error: String? = null,
+        detail: String? = null,
+        diagnosticCategory: DiagnosticCategory? = null,
+    ) {
+        db.vmDao().updateStatus(
+            id = vmId,
+            status = status.name,
+            lastError = error,
+            detail = detail,
+            diagCategory = diagnosticCategory?.name,
+            updatedAt = System.currentTimeMillis(),
+        )
+    }
+
+    suspend fun updateVmBackend(vm: VmConfig, backendType: BackendType) {
+        val newMode = when (backendType) {
+            BackendType.QEMU_TCG -> VirtualizationMode.SOFTWARE_EXPERIMENTAL
+            BackendType.AVF -> if (vm.protectedVmRequested) VirtualizationMode.PROTECTED_PKVM else VirtualizationMode.NON_PROTECTED_HW
+            BackendType.CROSVM_POC -> VirtualizationMode.NON_PROTECTED_HW
+        }
+        val protected = backendType == BackendType.AVF && vm.protectedVmRequested
+        db.vmDao().updateBackend(
+            id = vm.id,
+            backendType = backendType.name,
+            virtualizationMode = newMode.name,
+            protectedVm = protected,
+            updatedAt = System.currentTimeMillis(),
+        )
+        log(vm.id, "INFO", "backend-select", "Explicitly switched VM '${vm.name}' backend to ${backendType.displayName}.")
+    }
+
+    suspend fun importKernelForVm(vm: VmConfig, uri: Uri): Result<KernelMetadata> = withContext(Dispatchers.IO) {
+        val result = kernelArtifactManager.importFromSaf(uri)
+        result.map { (file, metadata) ->
+            db.vmDao().updateKernel(
+                id = vm.id,
+                kernelPath = file.absolutePath,
+                kernelStatus = metadata.status.name,
+                kernelSha256 = metadata.sha256,
+                updatedAt = System.currentTimeMillis(),
+            )
+            log(
+                vm.id,
+                if (metadata.isArm64LinuxImage) "INFO" else "WARN",
+                "kernel-manager",
+                "Imported '${file.name}': status=${metadata.status.label}, magic=${metadata.magicHex}. ${metadata.note}",
+            )
+            audit(
+                "kernel-manager",
+                "IMPORT_KERNEL_SAF",
+                metadata.isArm64LinuxImage,
+                "VM ${vm.id}: ${file.name} -> ${metadata.status.label}",
+            )
+            metadata
+        }
+    }
+
+    suspend fun prepareRootfsForVm(vm: VmConfig): Result<RootfsReport> = withContext(Dispatchers.IO) {
+        val archivePath = vm.rootfsPath
+            ?: return@withContext Result.failure(IllegalStateException("No rootfs archive is linked to '${vm.name}'."))
+        val archiveFile = File(archivePath)
+        if (!archiveFile.exists()) {
+            return@withContext Result.failure(IllegalStateException("Rootfs archive missing on disk: $archivePath"))
+        }
+        db.vmDao().updateRootfsStatus(
+            id = vm.id,
+            rootfsStatus = RootfsStatus.PREPARING.name,
+            preparedPath = null,
+            updatedAt = System.currentTimeMillis(),
+        )
+        val vmRootfsDir = File(diskManager.vmsRoot, "${vm.id}/rootfs")
+        val prepResult = rootfsPreparationManager.prepareTarGzRootfs(archiveFile, vmRootfsDir)
+        prepResult.onSuccess { report ->
+            db.vmDao().updateRootfsStatus(
+                id = vm.id,
+                rootfsStatus = report.status.name,
+                preparedPath = report.preparedDirPath,
+                updatedAt = System.currentTimeMillis(),
+            )
+            log(
+                vm.id,
+                if (report.status == RootfsStatus.VERIFIED) "INFO" else "WARN",
+                "rootfs-manager",
+                report.note,
+            )
+            audit("rootfs-manager", "PREPARE_ROOTFS", report.status == RootfsStatus.VERIFIED, "VM ${vm.id}: ${report.status.label} (${report.extractedFileCount} files).")
+        }.onFailure { err ->
+            db.vmDao().updateRootfsStatus(
+                id = vm.id,
+                rootfsStatus = RootfsStatus.INCOMPATIBLE.name,
+                preparedPath = null,
+                updatedAt = System.currentTimeMillis(),
+            )
+            log(vm.id, "ERROR", "rootfs-manager", "Rootfs extraction failed: ${err.message}")
+        }
+        prepResult
     }
 
     suspend fun resizeVmDisk(vm: VmConfig, newSizeGb: Int): Result<Long> = withContext(Dispatchers.IO) {
@@ -389,6 +515,14 @@ class AlsRepository(
         updatedAtMillis = updatedAtMillis,
         lastError = lastError,
         lastStatusDetail = lastStatusDetail,
+        backendType = runCatching { BackendType.valueOf(backendType) }.getOrDefault(BackendType.AVF),
+        kernelStatus = runCatching { KernelStatus.valueOf(kernelStatus) }.getOrDefault(KernelStatus.NOT_INSTALLED),
+        kernelSha256 = kernelSha256,
+        rootfsStatus = runCatching { RootfsStatus.valueOf(rootfsStatus) }.getOrDefault(RootfsStatus.NOT_DOWNLOADED),
+        rootfsPreparedPath = rootfsPreparedPath,
+        lastDiagnosticCategory = lastDiagnosticCategory?.let {
+            runCatching { DiagnosticCategory.valueOf(it) }.getOrNull()
+        },
     )
 
     private fun VmConfig.toEntity(): VmEntity = VmEntity(
@@ -418,6 +552,12 @@ class AlsRepository(
         updatedAtMillis = updatedAtMillis,
         lastError = lastError,
         lastStatusDetail = lastStatusDetail,
+        backendType = backendType.name,
+        kernelStatus = kernelStatus.name,
+        kernelSha256 = kernelSha256,
+        rootfsStatus = rootfsStatus.name,
+        rootfsPreparedPath = rootfsPreparedPath,
+        lastDiagnosticCategory = lastDiagnosticCategory?.name,
     )
 
     private fun IsoEntity.toDomain(): IsoRecord = IsoRecord(
